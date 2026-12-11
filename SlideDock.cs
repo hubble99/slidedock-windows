@@ -8382,6 +8382,9 @@ namespace SlideDock
         public int DiskUsedPct;
         public double DiskFreeGb;
         public double DiskTotalGb;
+        public double TempC;
+        public double PeakTempC;
+        public DateTime PeakTempAt;
         public int TotalProcs;
         public List<ProcSnap> Apps;
     }
@@ -8426,6 +8429,110 @@ namespace SlideDock
         static bool hasPrevSys;
         public static int LastCpuPct, LastRamPct;
         public static double LastRamUsedGb, LastRamTotalGb;
+        public static double LastTempC = -1, PeakTempC = -1;
+        public static DateTime PeakTempAt = DateTime.MinValue;
+
+        // pembaca suhu CPU ringan via PerformanceCounter Thermal Zone (tanpa WMI polling)
+        class ThermalSensor
+        {
+            public PerformanceCounter Counter;
+            public bool HighPrecision;
+        }
+        static readonly object tempLock = new object();
+        static List<ThermalSensor> tempSensors;
+        static int tempInitState; // 0 = belum, 1 = sedang inisialisasi, 2 = siap
+        static DateTime lastTempSampleAt = DateTime.MinValue;
+
+        static void EnsureTempSensorsAsync()
+        {
+            if (Interlocked.CompareExchange(ref tempInitState, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<ThermalSensor> list = new List<ThermalSensor>();
+                try
+                {
+                    if (PerformanceCounterCategory.Exists("Thermal Zone Information"))
+                    {
+                        PerformanceCounterCategory cat = new PerformanceCounterCategory("Thermal Zone Information");
+                        string[] names = cat.GetInstanceNames();
+                        foreach (string inst in names)
+                        {
+                            try
+                            {
+                                PerformanceCounter pc = new PerformanceCounter("Thermal Zone Information", "High Precision Temperature", inst, true);
+                                pc.NextValue();
+                                list.Add(new ThermalSensor { Counter = pc, HighPrecision = true });
+                            }
+                            catch
+                            {
+                                try
+                                {
+                                    PerformanceCounter pc = new PerformanceCounter("Thermal Zone Information", "Temperature", inst, true);
+                                    pc.NextValue();
+                                    list.Add(new ThermalSensor { Counter = pc, HighPrecision = false });
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                lock (tempLock)
+                {
+                    tempSensors = list;
+                    tempInitState = 2;
+                }
+                SampleTempIfDue(true);
+            });
+        }
+
+        static void SampleTempIfDue(bool force)
+        {
+            if (tempInitState == 0) { EnsureTempSensorsAsync(); return; }
+            if (tempInitState != 2) return;
+            DateTime now = DateTime.UtcNow;
+            if (!force && (now - lastTempSampleAt).TotalSeconds < 2.0) return;
+            lastTempSampleAt = now;
+
+            double maxC = -1;
+            lock (tempLock)
+            {
+                if (tempSensors == null || tempSensors.Count == 0) return;
+                for (int i = 0; i < tempSensors.Count; i++)
+                {
+                    try
+                    {
+                        float raw = tempSensors[i].Counter.NextValue();
+                        double c = tempSensors[i].HighPrecision ? (raw / 10.0 - 273.15) : (raw - 273.15);
+                        if (c > 1.0 && c < 125.0 && c > maxC) maxC = c;
+                    }
+                    catch { }
+                }
+            }
+            if (maxC > 0)
+            {
+                LastTempC = maxC;
+                if (maxC > PeakTempC)
+                {
+                    PeakTempC = maxC;
+                    PeakTempAt = DateTime.Now;
+                }
+            }
+        }
+
+        public static void ResetPeakTemp()
+        {
+            if (LastTempC > 0)
+            {
+                PeakTempC = LastTempC;
+                PeakTempAt = DateTime.Now;
+            }
+            else
+            {
+                PeakTempC = -1;
+                PeakTempAt = DateTime.MinValue;
+            }
+        }
 
         // baca CPU & RAM global via Win32 native (sangat ringan, tanpa WMI/PerformanceCounter)
         public static void SampleGlobal()
@@ -8458,6 +8565,7 @@ namespace SlideDock
                     LastRamPct = (int)ms.dwMemoryLoad;
                 }
             }
+            SampleTempIfDue(false);
         }
 
         // state delta per proses (hanya dipakai saat popup System Monitor terbuka)
@@ -8499,6 +8607,9 @@ namespace SlideDock
             snap.RamPct = LastRamPct;
             snap.RamUsedGb = LastRamUsedGb;
             snap.RamTotalGb = LastRamTotalGb;
+            snap.TempC = LastTempC;
+            snap.PeakTempC = PeakTempC;
+            snap.PeakTempAt = PeakTempAt;
             try
             {
                 DriveInfo drv = new DriveInfo("C");
@@ -8623,8 +8734,10 @@ namespace SlideDock
         readonly TextBlock cpuVal = new TextBlock(), cpuSub = new TextBlock();
         readonly TextBlock ramVal = new TextBlock(), ramSub = new TextBlock();
         readonly TextBlock dskVal = new TextBlock(), dskSub = new TextBlock();
-        readonly Border cpuFill = new Border(), ramFill = new Border(), dskFill = new Border();
-        readonly Border cpuCard, ramCard, dskCard;
+        readonly TextBlock tmpVal = new TextBlock(), tmpSub = new TextBlock();
+        readonly Border cpuFill = new Border(), ramFill = new Border(), dskFill = new Border(), tmpFill = new Border();
+        readonly Border cpuCard, ramCard, dskCard, tmpCard;
+        readonly TextBlock tmpTip = new TextBlock();
         readonly TextBox filterBox = new TextBox();
         readonly TextBlock filterHint = new TextBlock();
         readonly StackPanel sortRow = new StackPanel();
@@ -8639,7 +8752,7 @@ namespace SlideDock
         public SysMonPop()
         {
             Border card = UI.Card(20, 14);
-            card.Width = 430;
+            card.Width = 456;
             StackPanel root = new StackPanel();
             root.Margin = new Thickness(16, 14, 16, 12);
 
@@ -8676,17 +8789,34 @@ namespace SlideDock
             hdr.Children.Add(tmBtn);
             root.Children.Add(hdr);
 
-            // 3 kartu ringkasan: CPU, RAM, Disk (klik kartu = urutkan berdasarkan metrik tersebut)
+            // 4 kartu ringkasan: CPU, Temp, RAM, Disk (klik kartu = urutkan / reset peak suhu)
             UniformGrid metrics = new UniformGrid();
-            metrics.Columns = 3;
+            metrics.Columns = 4;
             metrics.Margin = new Thickness(0, 12, 0, 10);
             cpuCard = MakeMetricCard("CPU", cpuVal, cpuSub, cpuFill, "cpu");
+            tmpCard = MakeMetricCard("Temp", tmpVal, tmpSub, tmpFill, null);
             ramCard = MakeMetricCard("RAM", ramVal, ramSub, ramFill, "ram");
             dskCard = MakeMetricCard("Disk", dskVal, dskSub, dskFill, "disk");
-            cpuCard.Margin = new Thickness(0, 0, 4, 0);
+            cpuCard.Margin = new Thickness(0, 0, 3, 0);
+            tmpCard.Margin = new Thickness(2, 0, 2, 0);
             ramCard.Margin = new Thickness(2, 0, 2, 0);
-            dskCard.Margin = new Thickness(4, 0, 0, 0);
+            dskCard.Margin = new Thickness(3, 0, 0, 0);
+            tmpTip.Text = "CPU temperature (click to reset peak)";
+            UI.Tip(tmpCard, tmpTip);
+            tmpCard.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                SysPerf.ResetPeakTemp();
+                if (lastSnap != null)
+                {
+                    lastSnap.TempC = SysPerf.LastTempC;
+                    lastSnap.PeakTempC = SysPerf.PeakTempC;
+                    lastSnap.PeakTempAt = SysPerf.PeakTempAt;
+                    RenderSummary(lastSnap);
+                }
+            };
             metrics.Children.Add(cpuCard);
+            metrics.Children.Add(tmpCard);
             metrics.Children.Add(ramCard);
             metrics.Children.Add(dskCard);
             root.Children.Add(metrics);
@@ -8849,7 +8979,8 @@ namespace SlideDock
             sp.Children.Add(sub);
             sp.Children.Add(track);
             c.Child = sp;
-            c.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; SetSort(sortKey); };
+            if (!string.IsNullOrEmpty(sortKey))
+                c.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; SetSort(sortKey); };
             return c;
         }
 
@@ -8894,20 +9025,43 @@ namespace SlideDock
 
         void RenderSummary(SysSnap s)
         {
+            const double barMax = 80.0;
             subTxt.Text = s.TotalProcs + " processes  \u00B7  " + Environment.ProcessorCount + " logical cores";
             cpuVal.Text = ((int)Math.Round(s.CpuPct)) + "%";
             cpuSub.Text = Environment.ProcessorCount + " threads";
-            cpuFill.Width = Math.Max(0, Math.Min(108, 108.0 * s.CpuPct / 100.0));
+            cpuFill.Width = Math.Max(0, Math.Min(barMax, barMax * s.CpuPct / 100.0));
             cpuFill.Background = s.CpuPct >= 80 ? (Brush)new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71)) : UI.AccentInk;
+
+            if (s.TempC > 0)
+            {
+                int curT = (int)Math.Round(s.TempC);
+                int peakT = s.PeakTempC > 0 ? (int)Math.Round(s.PeakTempC) : curT;
+                tmpVal.Text = curT + "\u00B0C";
+                tmpSub.Text = "Peak " + peakT + "\u00B0C";
+                tmpFill.Width = Math.Max(0, Math.Min(barMax, barMax * s.TempC / 100.0));
+                tmpFill.Background = s.TempC >= 85 ? (Brush)new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71))
+                                   : (s.TempC >= 75 ? (Brush)new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)) : UI.AccentInk);
+                string at = s.PeakTempAt != DateTime.MinValue ? (" at " + s.PeakTempAt.ToString("HH:mm")) : "";
+                tmpTip.Text = "CPU " + s.TempC.ToString("0.0", CultureInfo.InvariantCulture) + "\u00B0C  \u00B7  Peak " +
+                    (s.PeakTempC > 0 ? s.PeakTempC : s.TempC).ToString("0.0", CultureInfo.InvariantCulture) + "\u00B0C" + at + "  \u00B7  Click to reset peak";
+            }
+            else
+            {
+                tmpVal.Text = "N/A";
+                tmpSub.Text = "No sensor";
+                tmpFill.Width = 0;
+                tmpFill.Background = UI.AccentInk;
+                tmpTip.Text = "No thermal zone sensor exposed";
+            }
 
             ramVal.Text = s.RamPct + "%";
             ramSub.Text = s.RamUsedGb.ToString("0.0", CultureInfo.InvariantCulture) + " / " + s.RamTotalGb.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
-            ramFill.Width = Math.Max(0, Math.Min(108, 108.0 * s.RamPct / 100.0));
+            ramFill.Width = Math.Max(0, Math.Min(barMax, barMax * s.RamPct / 100.0));
             ramFill.Background = s.RamPct >= 85 ? (Brush)new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)) : UI.AccentInk;
 
             dskVal.Text = SysPerf.FormatRate(s.DiskBps);
             dskSub.Text = "C: " + s.DiskFreeGb.ToString("0", CultureInfo.InvariantCulture) + " GB free";
-            dskFill.Width = Math.Max(0, Math.Min(108, 108.0 * s.DiskUsedPct / 100.0));
+            dskFill.Width = Math.Max(0, Math.Min(barMax, barMax * s.DiskUsedPct / 100.0));
         }
 
         void RenderApps()
@@ -10946,7 +11100,10 @@ namespace SlideDock
             string r = Layout.V ? (SysPerf.LastRamPct + "%") : ("RAM " + SysPerf.LastRamPct + "%");
             if (sysCpuText.Text != c) sysCpuText.Text = c;
             if (sysRamText.Text != r) sysRamText.Text = r;
-            sysTip.Text = "System Monitor  \u00B7  CPU " + SysPerf.LastCpuPct + "%  \u00B7  RAM " + SysPerf.LastRamPct + "% (" +
+            string tPart = SysPerf.LastTempC > 0
+                ? ("  \u00B7  Temp " + ((int)Math.Round(SysPerf.LastTempC)) + "\u00B0C (Peak " + ((int)Math.Round(SysPerf.PeakTempC > 0 ? SysPerf.PeakTempC : SysPerf.LastTempC)) + "\u00B0C)")
+                : "";
+            sysTip.Text = "System Monitor  \u00B7  CPU " + SysPerf.LastCpuPct + "%" + tPart + "  \u00B7  RAM " + SysPerf.LastRamPct + "% (" +
                 SysPerf.LastRamUsedGb.ToString("0.0", CultureInfo.InvariantCulture) + " / " +
                 SysPerf.LastRamTotalGb.ToString("0.0", CultureInfo.InvariantCulture) + " GB)";
         }
