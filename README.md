@@ -33,13 +33,14 @@ Updating downloads the new `SlideDock.exe`, checks its SHA-256 checksum, swaps t
 - **Search** for apps, files and the web
 - **Status icons**: Wi‑Fi, volume and a battery ring (blue bolt while charging); each icon opens its own panel (Wi‑Fi list, volume, battery), scroll on the volume icon to change volume
 - **Quick Settings**: brightness, volume, Wi‑Fi list and connect, Bluetooth on/off with paired and nearby devices (pair, connect or disconnect headphones and speakers, remove)
+- **System monitor**: live CPU and RAM readout on the dock. Click it to open the System Monitor popup with CPU, RAM and Disk I/O summary cards, an instant search filter, sort by CPU, RAM, Disk or Name, top grouped apps with one-click end process, and a shortcut to Task Manager. Detailed process metrics are only sampled while the popup is open
 - **Calendar + notifications** (dismiss one or clear all). Click a date to see that day: public holidays for your country (taken from Windows *Country or region*, shown as red dates, names in the local language or English), observances, and your Google Calendar events. **Open in Google Calendar** and **+ Event** open that day in your browser
 - **Google Calendar (read-only)**: paste your calendar's *Secret address in iCal format* in Dock settings → Calendar. Events show as blue dots and in the day panel; the link is stored encrypted for your Windows account. Works with any iCal link (Outlook, iCloud)
 - **Themes**: Glass 1 (dark frosted glass, white text), Glass 2 (bright white frosted glass, black text) or Dark
 - **Dock settings** in Start, changes apply right away:
   - **Appearance**: theme, position, dock size (Auto picks a smaller dock on small screens), magnify strength, open-app indicator (line, dot or none), 12- or 24-hour clock, date and battery percentage on the dock, Simple (icon buttons) or Detailed volume and battery panels
   - **Dock behavior**: Floating (floats over apps, can shrink to a notch), Fixed (like the taskbar: maximized apps stop at the dock) or Auto-hide (appears when the pointer touches the screen edge); drag the notch or dock along its edge; hide in fullscreen apps; start with Windows
-  - **Dock contents**: pinned and open apps, pinned only or open only; open apps from all screens or only this one; show or hide the Start button, Search, Recycle Bin, Wi-Fi, Volume, Battery and the clock
+  - **Dock contents**: pinned and open apps, pinned only or open only; open apps from all screens or only this one; show or hide the Start button, Search, Recycle Bin, Wi-Fi, Volume, Battery, System monitor and the clock
   - **Interaction**: clicking an open app shows it or also minimizes it, middle-click opens a new window or closes the app, window previews on hover
   - Calendar and updates
 - **Position**: bottom, left or right; one dock per monitor, per‑monitor DPI. Popups (Start, calendar, status panels) open next to the dock wherever it is

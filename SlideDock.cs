@@ -1234,17 +1234,19 @@ namespace SlideDock
 
         public static void Install()
         {
+            proc = Callback;
             EventManager.RegisterClassHandler(typeof(ContextMenu), ContextMenu.OpenedEvent, new RoutedEventHandler(delegate(object s, RoutedEventArgs e)
             {
                 ContextMenu m = s as ContextMenu;
                 if (m != null && !open.Contains(m)) open.Add(m);
+                if (open.Count > 0 && hook == IntPtr.Zero)
+                    hook = Native.SetWindowsHookEx(14, proc, Native.GetModuleHandle(null), 0);   // pasang WH_MOUSE_LL hanya saat menu terbuka
             }));
             EventManager.RegisterClassHandler(typeof(ContextMenu), ContextMenu.ClosedEvent, new RoutedEventHandler(delegate(object s, RoutedEventArgs e)
             {
                 open.Remove(s as ContextMenu);
+                if (open.Count == 0 && hook != IntPtr.Zero) Uninstall();                         // lepas hook segera saat semua menu tertutup
             }));
-            proc = Callback;
-            hook = Native.SetWindowsHookEx(14, proc, Native.GetModuleHandle(null), 0);   // WH_MOUSE_LL
         }
 
         public static void CloseAll()
@@ -8341,6 +8343,707 @@ namespace SlideDock
         }
     }
 
+    // ================= monitor sistem ringan (CPU / RAM / Disk & top apps) =================
+    class ProcSnap
+    {
+        public string Name;
+        public string Exe;
+        public int Count;
+        public double CpuPct;
+        public long RamBytes;
+        public double DiskBps;
+        public List<int> Pids;
+    }
+
+    class SysSnap
+    {
+        public double CpuPct;
+        public int RamPct;
+        public double RamUsedGb;
+        public double RamTotalGb;
+        public double DiskBps;
+        public int DiskUsedPct;
+        public double DiskFreeGb;
+        public double DiskTotalGb;
+        public int TotalProcs;
+        public List<ProcSnap> Apps;
+    }
+
+    static class SysPerf
+    {
+        [StructLayout(LayoutKind.Sequential)] struct FILETIME { public uint lo, hi; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS io);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+
+        static ulong Ft(FILETIME f) { return ((ulong)f.hi << 32) | f.lo; }
+
+        static readonly object globLock = new object();
+        static ulong prevIdle, prevKernel, prevUser;
+        static bool hasPrevSys;
+        public static int LastCpuPct, LastRamPct;
+        public static double LastRamUsedGb, LastRamTotalGb;
+
+        // baca CPU & RAM global via Win32 native (sangat ringan, tanpa WMI/PerformanceCounter)
+        public static void SampleGlobal()
+        {
+            lock (globLock)
+            {
+                FILETIME id, kn, us;
+                if (GetSystemTimes(out id, out kn, out us))
+                {
+                    ulong i = Ft(id), k = Ft(kn), u = Ft(us);
+                    if (hasPrevSys)
+                    {
+                        ulong di = i - prevIdle;
+                        ulong dt = (k - prevKernel) + (u - prevUser);
+                        if (dt > 0)
+                        {
+                            double pct = (1.0 - (double)di / (double)dt) * 100.0;
+                            LastCpuPct = (int)Math.Round(Math.Max(0, Math.Min(100, pct)));
+                        }
+                    }
+                    prevIdle = i; prevKernel = k; prevUser = u;
+                    hasPrevSys = true;
+                }
+                MEMORYSTATUSEX ms = new MEMORYSTATUSEX();
+                ms.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                if (GlobalMemoryStatusEx(ref ms) && ms.ullTotalPhys > 0)
+                {
+                    LastRamTotalGb = ms.ullTotalPhys / 1073741824.0;
+                    LastRamUsedGb = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+                    LastRamPct = (int)ms.dwMemoryLoad;
+                }
+            }
+        }
+
+        // state delta per proses (hanya dipakai saat popup System Monitor terbuka)
+        static readonly object procLock = new object();
+        static Dictionary<int, long> prevProcCpu = new Dictionary<int, long>();
+        static Dictionary<int, ulong> prevProcIo = new Dictionary<int, ulong>();
+        static Dictionary<int, string> exeCache = new Dictionary<int, string>();
+        static DateTime prevProcAt = DateTime.MinValue;
+
+        public static void ResetDetailed()
+        {
+            lock (procLock)
+            {
+                prevProcCpu.Clear();
+                prevProcIo.Clear();
+                prevProcAt = DateTime.MinValue;
+            }
+        }
+
+        static ulong ReadIoBytes(int pid)
+        {
+            IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (h == IntPtr.Zero) return 0;
+            try
+            {
+                IO_COUNTERS io;
+                return GetProcessIoCounters(h, out io) ? (io.ReadTransferCount + io.WriteTransferCount) : 0;
+            }
+            catch { return 0; }
+            finally { CloseHandle(h); }
+        }
+
+        // kumpulkan ringkasan sistem + top app (dikelompokkan per nama proses) di thread latar
+        public static SysSnap SampleDetailed()
+        {
+            SampleGlobal();
+            SysSnap snap = new SysSnap();
+            snap.CpuPct = LastCpuPct;
+            snap.RamPct = LastRamPct;
+            snap.RamUsedGb = LastRamUsedGb;
+            snap.RamTotalGb = LastRamTotalGb;
+            try
+            {
+                DriveInfo drv = new DriveInfo("C");
+                snap.DiskTotalGb = drv.TotalSize / 1073741824.0;
+                snap.DiskFreeGb = drv.AvailableFreeSpace / 1073741824.0;
+                snap.DiskUsedPct = drv.TotalSize > 0 ? (int)Math.Round((1.0 - (double)drv.AvailableFreeSpace / (double)drv.TotalSize) * 100.0) : 0;
+            }
+            catch { }
+
+            DateTime now = DateTime.UtcNow;
+            double dtSec;
+            Dictionary<int, long> nextCpu = new Dictionary<int, long>();
+            Dictionary<int, ulong> nextIo = new Dictionary<int, ulong>();
+            Dictionary<string, ProcSnap> grouped = new Dictionary<string, ProcSnap>(StringComparer.OrdinalIgnoreCase);
+            int cores = Math.Max(1, Environment.ProcessorCount);
+            double totalDiskBps = 0;
+
+            Process[] all;
+            try { all = Process.GetProcesses(); }
+            catch { all = new Process[0]; }
+            snap.TotalProcs = all.Length;
+
+            lock (procLock)
+            {
+                dtSec = prevProcAt == DateTime.MinValue ? 0 : (now - prevProcAt).TotalSeconds;
+                if (dtSec < 0.1) dtSec = 0;
+
+                foreach (Process p in all)
+                {
+                    try
+                    {
+                        int pid = p.Id;
+                        if (pid == 0 || pid == 4) continue;
+                        string name = p.ProcessName;
+                        if (string.IsNullOrEmpty(name)) continue;
+
+                        long ram = 0;
+                        try { ram = p.WorkingSet64; } catch { }
+
+                        double cpuPct = 0;
+                        try
+                        {
+                            long ticks = p.TotalProcessorTime.Ticks;
+                            nextCpu[pid] = ticks;
+                            long oldTicks;
+                            if (dtSec > 0 && prevProcCpu.TryGetValue(pid, out oldTicks) && ticks >= oldTicks)
+                            {
+                                double usedSec = (ticks - oldTicks) / 10000000.0;
+                                cpuPct = (usedSec / (dtSec * cores)) * 100.0;
+                                if (cpuPct > 100.0) cpuPct = 100.0;
+                            }
+                        }
+                        catch { }
+
+                        double diskBps = 0;
+                        ulong ioNow = ReadIoBytes(pid);
+                        if (ioNow > 0)
+                        {
+                            nextIo[pid] = ioNow;
+                            ulong oldIo;
+                            if (dtSec > 0 && prevProcIo.TryGetValue(pid, out oldIo) && ioNow >= oldIo)
+                            {
+                                diskBps = (ioNow - oldIo) / dtSec;
+                                totalDiskBps += diskBps;
+                            }
+                        }
+
+                        string exe = null;
+                        if (!exeCache.TryGetValue(pid, out exe))
+                        {
+                            try { exe = p.MainModule != null ? p.MainModule.FileName : null; } catch { exe = null; }
+                            exeCache[pid] = exe;
+                        }
+
+                        ProcSnap g;
+                        if (!grouped.TryGetValue(name, out g))
+                        {
+                            g = new ProcSnap { Name = name, Exe = exe, Pids = new List<int>() };
+                            grouped[name] = g;
+                        }
+                        g.Count++;
+                        g.CpuPct += cpuPct;
+                        g.RamBytes += ram;
+                        g.DiskBps += diskBps;
+                        g.Pids.Add(pid);
+                        if (g.Exe == null && exe != null) g.Exe = exe;
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+
+                prevProcCpu = nextCpu;
+                prevProcIo = nextIo;
+                prevProcAt = now;
+                if (exeCache.Count > 500) exeCache.Clear();
+            }
+
+            snap.DiskBps = totalDiskBps;
+            snap.Apps = grouped.Values.ToList();
+            return snap;
+        }
+
+        public static string FormatBytes(long b)
+        {
+            if (b >= 1073741824L) return (b / 1073741824.0).ToString("0.00", CultureInfo.InvariantCulture) + " GB";
+            return (b / 1048576.0).ToString("0", CultureInfo.InvariantCulture) + " MB";
+        }
+
+        public static string FormatRate(double bps)
+        {
+            if (bps < 1024) return "0 KB/s";
+            if (bps >= 1048576.0) return (bps / 1048576.0).ToString("0.1", CultureInfo.InvariantCulture) + " MB/s";
+            return (bps / 1024.0).ToString("0", CultureInfo.InvariantCulture) + " KB/s";
+        }
+    }
+
+    // popup System Monitor bergaya SlideDock: ringkasan CPU/RAM/Disk, filter nama, sort, dan daftar top app
+    class SysMonPop : Popover
+    {
+        readonly DispatcherTimer pollTimer = new DispatcherTimer();
+        readonly TextBlock subTxt = new TextBlock();
+        readonly TextBlock cpuVal = new TextBlock(), cpuSub = new TextBlock();
+        readonly TextBlock ramVal = new TextBlock(), ramSub = new TextBlock();
+        readonly TextBlock dskVal = new TextBlock(), dskSub = new TextBlock();
+        readonly Border cpuFill = new Border(), ramFill = new Border(), dskFill = new Border();
+        readonly Border cpuCard, ramCard, dskCard;
+        readonly TextBox filterBox = new TextBox();
+        readonly TextBlock filterHint = new TextBlock();
+        readonly StackPanel sortRow = new StackPanel();
+        readonly StackPanel appList = new StackPanel();
+        readonly Dictionary<string, Border> sortBtns = new Dictionary<string, Border>();
+        readonly Dictionary<string, TextBlock> sortLbls = new Dictionary<string, TextBlock>();
+
+        string sortBy = "cpu";      // "cpu", "ram", "disk", "name"
+        SysSnap lastSnap;
+        bool busy;
+
+        public SysMonPop()
+        {
+            Border card = UI.Card(20, 14);
+            card.Width = 430;
+            StackPanel root = new StackPanel();
+            root.Margin = new Thickness(16, 14, 16, 12);
+
+            // header: judul + tombol Task Manager
+            Grid hdr = new Grid();
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            StackPanel titleBox = new StackPanel();
+            TextBlock ttl = new TextBlock();
+            ttl.Text = "System Monitor";
+            ttl.Foreground = UI.Fg;
+            ttl.FontSize = 15;
+            ttl.FontWeight = FontWeights.SemiBold;
+            ttl.FontFamily = UI.Text;
+            subTxt.Text = "Measuring...";
+            subTxt.Foreground = UI.Ink(0xA0);
+            subTxt.FontSize = 11.5;
+            subTxt.FontFamily = UI.Text;
+            titleBox.Children.Add(ttl);
+            titleBox.Children.Add(subTxt);
+            hdr.Children.Add(titleBox);
+
+            Border tmBtn = new Border();
+            tmBtn.CornerRadius = new CornerRadius(8);
+            tmBtn.Padding = new Thickness(9, 5, 9, 5);
+            tmBtn.Background = UI.Ink(0x20);
+            tmBtn.Cursor = Cursors.Hand;
+            tmBtn.VerticalAlignment = VerticalAlignment.Center;
+            UI.Hover(tmBtn, 0x36);
+            TextBlock tmTxt = new TextBlock { Text = "Task Manager", Foreground = UI.Fg, FontSize = 11.5, FontFamily = UI.Text };
+            tmBtn.Child = tmTxt;
+            tmBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; HidePanel(); Launcher.Open("taskmgr.exe"); };
+            Grid.SetColumn(tmBtn, 1);
+            hdr.Children.Add(tmBtn);
+            root.Children.Add(hdr);
+
+            // 3 kartu ringkasan: CPU, RAM, Disk (klik kartu = urutkan berdasarkan metrik tersebut)
+            UniformGrid metrics = new UniformGrid();
+            metrics.Columns = 3;
+            metrics.Margin = new Thickness(0, 12, 0, 10);
+            cpuCard = MakeMetricCard("CPU", cpuVal, cpuSub, cpuFill, "cpu");
+            ramCard = MakeMetricCard("RAM", ramVal, ramSub, ramFill, "ram");
+            dskCard = MakeMetricCard("Disk", dskVal, dskSub, dskFill, "disk");
+            cpuCard.Margin = new Thickness(0, 0, 4, 0);
+            ramCard.Margin = new Thickness(2, 0, 2, 0);
+            dskCard.Margin = new Thickness(4, 0, 0, 0);
+            metrics.Children.Add(cpuCard);
+            metrics.Children.Add(ramCard);
+            metrics.Children.Add(dskCard);
+            root.Children.Add(metrics);
+
+            // baris filter & pilihan urutan
+            Grid bar = new Grid();
+            bar.Margin = new Thickness(0, 0, 0, 8);
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border fBox = new Border();
+            fBox.CornerRadius = new CornerRadius(9);
+            fBox.Background = UI.Ink(0x1C);
+            fBox.BorderBrush = UI.Ink(0x2C);
+            fBox.BorderThickness = new Thickness(1);
+            fBox.Padding = new Thickness(8, 4, 8, 4);
+            fBox.Margin = new Thickness(0, 0, 8, 0);
+            Grid fg = new Grid();
+            fg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            fg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            TextBlock fIcon = UI.Glyph("\uE721", 11);
+            fIcon.Foreground = UI.Ink(0x90);
+            fIcon.VerticalAlignment = VerticalAlignment.Center;
+            fIcon.Margin = new Thickness(0, 0, 6, 0);
+            fg.Children.Add(fIcon);
+            filterBox.Background = Brushes.Transparent;
+            filterBox.BorderThickness = new Thickness(0);
+            filterBox.Foreground = UI.Fg;
+            filterBox.CaretBrush = UI.Fg;
+            filterBox.FontSize = 12;
+            filterBox.FontFamily = UI.Text;
+            filterBox.VerticalContentAlignment = VerticalAlignment.Center;
+            filterHint.Text = "Filter apps...";
+            filterHint.Foreground = UI.Ink(0x80);
+            filterHint.FontSize = 12;
+            filterHint.FontFamily = UI.Text;
+            filterHint.IsHitTestVisible = false;
+            filterHint.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(filterBox, 1);
+            Grid.SetColumn(filterHint, 1);
+            fg.Children.Add(filterBox);
+            fg.Children.Add(filterHint);
+            fBox.Child = fg;
+            bar.Children.Add(fBox);
+
+            sortRow.Orientation = Orientation.Horizontal;
+            sortRow.VerticalAlignment = VerticalAlignment.Center;
+            string[][] sorts = new string[][] {
+                new string[] { "cpu", "CPU" },
+                new string[] { "ram", "RAM" },
+                new string[] { "disk", "Disk" },
+                new string[] { "name", "Name" }
+            };
+            foreach (string[] sr in sorts)
+            {
+                string key = sr[0];
+                Border b = new Border();
+                b.CornerRadius = new CornerRadius(7);
+                b.Padding = new Thickness(7, 4, 7, 4);
+                b.Margin = new Thickness(2, 0, 0, 0);
+                b.Cursor = Cursors.Hand;
+                TextBlock tb = new TextBlock { Text = sr[1], FontSize = 11, FontFamily = UI.Text, FontWeight = FontWeights.SemiBold };
+                b.Child = tb;
+                b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; SetSort(key); };
+                sortBtns[key] = b;
+                sortLbls[key] = tb;
+                sortRow.Children.Add(b);
+            }
+            Grid.SetColumn(sortRow, 1);
+            bar.Children.Add(sortRow);
+            root.Children.Add(bar);
+
+            // header kolom tabel top apps
+            Grid colHdr = new Grid();
+            colHdr.Margin = new Thickness(6, 0, 10, 4);
+            colHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            colHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
+            colHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+            colHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+            colHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            AddColHdr(colHdr, 0, "Top apps", TextAlignment.Left);
+            AddColHdr(colHdr, 1, "CPU", TextAlignment.Right);
+            AddColHdr(colHdr, 2, "RAM", TextAlignment.Right);
+            AddColHdr(colHdr, 3, "Disk", TextAlignment.Right);
+            root.Children.Add(colHdr);
+
+            ScrollViewer sv = new ScrollViewer();
+            sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            sv.MaxHeight = 310;
+            sv.Content = appList;
+            root.Children.Add(sv);
+
+            card.Child = root;
+            Content = card;
+
+            filterBox.TextChanged += delegate
+            {
+                filterHint.Visibility = filterBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+                RenderApps();
+            };
+
+            pollTimer.Interval = TimeSpan.FromMilliseconds(1500);
+            pollTimer.Tick += delegate { PollAsync(); };
+            IsVisibleChanged += delegate
+            {
+                if (!IsVisible) { pollTimer.Stop(); }
+            };
+            StyleSortButtons();
+        }
+
+        static void AddColHdr(Grid g, int col, string text, TextAlignment align)
+        {
+            TextBlock t = new TextBlock();
+            t.Text = text;
+            t.Foreground = UI.Ink(0x88);
+            t.FontSize = 10.5;
+            t.FontWeight = FontWeights.SemiBold;
+            t.FontFamily = UI.Text;
+            t.TextAlignment = align;
+            Grid.SetColumn(t, col);
+            g.Children.Add(t);
+        }
+
+        Border MakeMetricCard(string label, TextBlock val, TextBlock sub, Border fill, string sortKey)
+        {
+            Border c = new Border();
+            c.CornerRadius = new CornerRadius(12);
+            c.Background = UI.Ink(0x1C);
+            c.BorderThickness = new Thickness(1);
+            c.BorderBrush = Brushes.Transparent;
+            c.Padding = new Thickness(10, 8, 10, 8);
+            c.Cursor = Cursors.Hand;
+            UI.Hover(c, 0x2C);
+            StackPanel sp = new StackPanel();
+            TextBlock lb = new TextBlock { Text = label, Foreground = UI.Ink(0x98), FontSize = 10.5, FontWeight = FontWeights.SemiBold, FontFamily = UI.Text };
+            val.Text = "-";
+            val.Foreground = UI.Fg;
+            val.FontSize = 16;
+            val.FontWeight = FontWeights.Bold;
+            val.FontFamily = UI.Text;
+            val.Margin = new Thickness(0, 1, 0, 1);
+            sub.Text = "";
+            sub.Foreground = UI.Ink(0xA0);
+            sub.FontSize = 10;
+            sub.FontFamily = UI.Text;
+            sub.TextTrimming = TextTrimming.CharacterEllipsis;
+            Border track = new Border();
+            track.Height = 4;
+            track.CornerRadius = new CornerRadius(2);
+            track.Background = UI.Ink(0x24);
+            track.Margin = new Thickness(0, 6, 0, 0);
+            fill.Height = 4;
+            fill.CornerRadius = new CornerRadius(2);
+            fill.HorizontalAlignment = HorizontalAlignment.Left;
+            fill.Background = UI.AccentInk;
+            fill.Width = 0;
+            track.Child = fill;
+            sp.Children.Add(lb);
+            sp.Children.Add(val);
+            sp.Children.Add(sub);
+            sp.Children.Add(track);
+            c.Child = sp;
+            c.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; SetSort(sortKey); };
+            return c;
+        }
+
+        void SetSort(string key)
+        {
+            if (sortBy == key) return;
+            sortBy = key;
+            StyleSortButtons();
+            RenderApps();
+        }
+
+        void StyleSortButtons()
+        {
+            foreach (KeyValuePair<string, Border> kv in sortBtns)
+            {
+                bool active = kv.Key == sortBy;
+                kv.Value.Background = active ? UI.AccentInk : UI.Ink(0x1C);
+                sortLbls[kv.Key].Foreground = active ? (Brush)Brushes.Black : UI.Fg;
+            }
+            cpuCard.BorderBrush = sortBy == "cpu" ? UI.AccentInk : Brushes.Transparent;
+            ramCard.BorderBrush = sortBy == "ram" ? UI.AccentInk : Brushes.Transparent;
+            dskCard.BorderBrush = sortBy == "disk" ? UI.AccentInk : Brushes.Transparent;
+        }
+
+        void PollAsync()
+        {
+            if (busy || !IsOpen) return;
+            busy = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                SysSnap snap = SysPerf.SampleDetailed();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    busy = false;
+                    if (!IsOpen) return;
+                    lastSnap = snap;
+                    RenderSummary(snap);
+                    RenderApps();
+                }));
+            });
+        }
+
+        void RenderSummary(SysSnap s)
+        {
+            subTxt.Text = s.TotalProcs + " processes  \u00B7  " + Environment.ProcessorCount + " logical cores";
+            cpuVal.Text = ((int)Math.Round(s.CpuPct)) + "%";
+            cpuSub.Text = Environment.ProcessorCount + " threads";
+            cpuFill.Width = Math.Max(0, Math.Min(108, 108.0 * s.CpuPct / 100.0));
+            cpuFill.Background = s.CpuPct >= 80 ? (Brush)new SolidColorBrush(Color.FromRgb(0xF8, 0x71, 0x71)) : UI.AccentInk;
+
+            ramVal.Text = s.RamPct + "%";
+            ramSub.Text = s.RamUsedGb.ToString("0.0", CultureInfo.InvariantCulture) + " / " + s.RamTotalGb.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
+            ramFill.Width = Math.Max(0, Math.Min(108, 108.0 * s.RamPct / 100.0));
+            ramFill.Background = s.RamPct >= 85 ? (Brush)new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)) : UI.AccentInk;
+
+            dskVal.Text = SysPerf.FormatRate(s.DiskBps);
+            dskSub.Text = "C: " + s.DiskFreeGb.ToString("0", CultureInfo.InvariantCulture) + " GB free";
+            dskFill.Width = Math.Max(0, Math.Min(108, 108.0 * s.DiskUsedPct / 100.0));
+        }
+
+        void RenderApps()
+        {
+            appList.Children.Clear();
+            if (lastSnap == null || lastSnap.Apps == null)
+            {
+                appList.Children.Add(Tiles.Note("Collecting process metrics..."));
+                return;
+            }
+            string q = (filterBox.Text ?? "").Trim();
+            IEnumerable<ProcSnap> seq = lastSnap.Apps;
+            if (q.Length > 0)
+                seq = seq.Where(x => x.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+
+            if (sortBy == "ram") seq = seq.OrderByDescending(x => x.RamBytes).ThenByDescending(x => x.CpuPct);
+            else if (sortBy == "disk") seq = seq.OrderByDescending(x => x.DiskBps).ThenByDescending(x => x.CpuPct);
+            else if (sortBy == "name") seq = seq.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase);
+            else seq = seq.OrderByDescending(x => x.CpuPct).ThenByDescending(x => x.RamBytes);
+
+            List<ProcSnap> top = seq.Take(15).ToList();
+            if (top.Count == 0)
+            {
+                appList.Children.Add(Tiles.Note("No matching processes"));
+                return;
+            }
+
+            long maxRam = Math.Max(1, top.Max(x => x.RamBytes));
+            double maxDisk = Math.Max(1024, top.Max(x => x.DiskBps));
+
+            foreach (ProcSnap p in top)
+            {
+                ProcSnap item = p;
+                Border row = new Border();
+                row.CornerRadius = new CornerRadius(9);
+                row.Padding = new Thickness(6, 5, 6, 5);
+                row.Margin = new Thickness(0, 0, 0, 3);
+                row.Background = UI.Ink(0x14);
+                UI.Hover(row, 0x28);
+
+                StackPanel wrap = new StackPanel();
+                Grid g = new Grid();
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+
+                Image ic = new Image();
+                ic.Width = 16;
+                ic.Height = 16;
+                ic.Margin = new Thickness(0, 0, 8, 0);
+                ic.VerticalAlignment = VerticalAlignment.Center;
+                RenderOptions.SetBitmapScalingMode(ic, BitmapScalingMode.HighQuality);
+                if (!string.IsNullOrEmpty(item.Exe)) ic.Source = Icons.FromPath(item.Exe);
+                g.Children.Add(ic);
+
+                TextBlock nm = new TextBlock();
+                nm.Text = item.Count > 1 ? item.Name + " (" + item.Count + ")" : item.Name;
+                nm.Foreground = UI.Fg;
+                nm.FontSize = 12;
+                nm.FontFamily = UI.Text;
+                nm.FontWeight = FontWeights.Medium;
+                nm.VerticalAlignment = VerticalAlignment.Center;
+                nm.TextTrimming = TextTrimming.CharacterEllipsis;
+                Grid.SetColumn(nm, 1);
+                g.Children.Add(nm);
+
+                TextBlock cTxt = MetricCell(item.CpuPct.ToString("0.0", CultureInfo.InvariantCulture) + "%", sortBy == "cpu");
+                Grid.SetColumn(cTxt, 2);
+                g.Children.Add(cTxt);
+
+                TextBlock rTxt = MetricCell(SysPerf.FormatBytes(item.RamBytes), sortBy == "ram");
+                Grid.SetColumn(rTxt, 3);
+                g.Children.Add(rTxt);
+
+                TextBlock dTxt = MetricCell(SysPerf.FormatRate(item.DiskBps), sortBy == "disk");
+                Grid.SetColumn(dTxt, 4);
+                g.Children.Add(dTxt);
+
+                Border kill = new Border();
+                kill.Width = 20;
+                kill.Height = 20;
+                kill.CornerRadius = new CornerRadius(5);
+                kill.Background = Brushes.Transparent;
+                kill.Cursor = Cursors.Hand;
+                kill.ToolTip = "End " + item.Name;
+                UI.Hover(kill, 0x38);
+                kill.Child = UI.Glyph("\uE711", 9);
+                kill.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    EndAppGroup(item);
+                };
+                Grid.SetColumn(kill, 5);
+                g.Children.Add(kill);
+
+                wrap.Children.Add(g);
+
+                // bar indikator tipis di bawah tiap baris sesuai metrik sort aktif
+                double ratio = sortBy == "ram" ? ((double)item.RamBytes / (double)maxRam)
+                             : sortBy == "disk" ? (item.DiskBps / maxDisk)
+                             : Math.Min(1.0, item.CpuPct / 100.0);
+                if (ratio > 0.01)
+                {
+                    Border barTrack = new Border { Height = 2, CornerRadius = new CornerRadius(1), Background = UI.Ink(0x1A), Margin = new Thickness(24, 4, 24, 0) };
+                    Border barFill = new Border { Height = 2, CornerRadius = new CornerRadius(1), HorizontalAlignment = HorizontalAlignment.Left, Background = UI.AccentInk, Width = Math.Max(4, Math.Min(330, 330.0 * ratio)) };
+                    barTrack.Child = barFill;
+                    wrap.Children.Add(barTrack);
+                }
+
+                row.Child = wrap;
+                appList.Children.Add(row);
+            }
+        }
+
+        static TextBlock MetricCell(string text, bool highlight)
+        {
+            TextBlock t = new TextBlock();
+            t.Text = text;
+            t.Foreground = highlight ? UI.AccentInk : UI.Ink(0xC0);
+            t.FontSize = 11.5;
+            t.FontWeight = highlight ? FontWeights.SemiBold : FontWeights.Normal;
+            t.FontFamily = UI.Text;
+            t.TextAlignment = TextAlignment.Right;
+            t.VerticalAlignment = VerticalAlignment.Center;
+            return t;
+        }
+
+        void EndAppGroup(ProcSnap item)
+        {
+            string msg = "End " + item.Name + (item.Count > 1 ? " (" + item.Count + " processes)" : "") + "?";
+            if (MessageBox.Show(msg, "System Monitor", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+            foreach (int pid in item.Pids)
+            {
+                try { using (Process p = Process.GetProcessById(pid)) p.Kill(); } catch { }
+            }
+            PollAsync();
+        }
+
+        public void ShowAt(Point center, double dockTop)
+        {
+            if (IsOpen) return;
+            SideAnchor = center.Y;
+            SysPerf.ResetDetailed();
+            StyleSortButtons();
+            PollAsync();
+            pollTimer.Start();
+            SlideIn(delegate(Size s) { return new Point(AlongX(s.Width, center.X), dockTop - s.Height + 6); });
+        }
+    }
+
     // ================= preview jendela saat hover ikon app yang berjalan =================
     class PreviewWindow : Window
     {
@@ -8759,7 +9462,7 @@ namespace SlideDock
     // ================= dock =================
     class DockWindow : Window
     {
-        public Action OnToggle, OnDoubleClick, OnFullscreen, OnSearch, OnPower, OnClock, OnTray;
+        public Action OnToggle, OnDoubleClick, OnFullscreen, OnSearch, OnPower, OnClock, OnTray, OnSysMon;
         public Action<string> OnQuick;      // "wifi", "sound" atau "battery": ikon status mana yang diklik
         public bool HotkeyOk;
         public double SurfaceTop
@@ -8791,6 +9494,10 @@ namespace SlideDock
         readonly StackPanel itemsPanel = new StackPanel();
         readonly TextBlock clockTime = new TextBlock();
         readonly TextBlock clockDate = new TextBlock();
+        readonly TextBlock sysCpuText = new TextBlock();
+        readonly TextBlock sysRamText = new TextBlock();
+        readonly TextBlock sysTip = new TextBlock();
+        Border sysTile;
         readonly Image binImage = new Image();
         readonly TextBlock netGlyph = UI.Glyph("\uE701", 15);
         readonly TextBlock volGlyph = UI.Glyph("\uE767", 15);
@@ -8851,6 +9558,7 @@ namespace SlideDock
             binTile = MakeBin();
             row.Children.Add(binTile);
             row.Children.Add(MakeStatus());
+            row.Children.Add(MakeSysMon());
             row.Children.Add(MakeClock());
             ApplyContents();
 
@@ -8934,6 +9642,7 @@ namespace SlideDock
             tickTimer.Tick += delegate { Tick(); };
             tickTimer.Start();
             UpdateStatus();
+            UpdateSysMon();
             Tick();
         }
         readonly DispatcherTimer tickTimer = new DispatcherTimer();
@@ -8981,7 +9690,7 @@ namespace SlideDock
         public void ApplyContents()
         {
             bool st = Prefs.Shows("start"), se = Prefs.Shows("search"), bin = Prefs.Shows("bin");
-            bool wifi = Prefs.Shows("wifi"), vol = Prefs.Shows("volume"), clk = Prefs.Shows("clock");
+            bool wifi = Prefs.Shows("wifi"), vol = Prefs.Shows("volume"), sys = Prefs.Shows("sys"), clk = Prefs.Shows("clock");
             bool bat = Prefs.Shows("battery") && HasBattery();
             Vis(startTile, st);
             Vis(searchTile, se);
@@ -8991,8 +9700,9 @@ namespace SlideDock
             Vis(volTile, vol);
             Vis(batTile, bat);
             Vis(statusTile, wifi || vol || bat);
+            Vis(sysTile, sys);
             Vis(clockTile, clk);
-            Vis(sepRight, bin || wifi || vol || bat || clk);
+            Vis(sepRight, bin || wifi || vol || bat || sys || clk);
             Vis(notchRing, bat);
             Vis(notchSep, bat);
             batRing.ShowNumber = Prefs.BatteryPct;
@@ -9004,9 +9714,10 @@ namespace SlideDock
         {
             DateTime now = DateTime.Now;
             CultureInfo en = CultureInfo.InvariantCulture;
-            if (!Prefs.Clock12) clockTime.Text = now.ToString("HH:mm");
-            else clockTime.Text = Layout.V ? now.ToString("h:mm", en) : now.ToString("h:mm tt", en);
-            clockDate.Text = now.ToString(Layout.V ? "dd/MM" : "dd/MM/yyyy");
+            string t = !Prefs.Clock12 ? now.ToString("HH:mm") : (Layout.V ? now.ToString("h:mm", en) : now.ToString("h:mm tt", en));
+            string d = now.ToString(Layout.V ? "dd/MM" : "dd/MM/yyyy");
+            if (clockTime.Text != t) clockTime.Text = t;
+            if (clockDate.Text != d) clockDate.Text = d;
         }
 
         // ----- mode dock: Floating / Fixed (memesan ruang layar) / Auto-hide -----
@@ -9059,17 +9770,39 @@ namespace SlideDock
             return p.Y >= b.Bottom - 2;
         }
 
+        // jarak kursor ke tepi layar tempat dock berada (px fisik); nilai besar jika di layar lain
+        int CursorEdgeDist()
+        {
+            POINT p;
+            if (hwnd == IntPtr.Zero || !GetCursorPos(out p)) return 9999;
+            System.Drawing.Rectangle b;
+            try { b = WF.Screen.FromHandle(hwnd).Bounds; } catch { return 9999; }
+            if (p.X < b.Left || p.X >= b.Right || p.Y < b.Top || p.Y >= b.Bottom) return 9999;
+            if (Layout.Side == 1) return p.X - b.Left;
+            if (Layout.Side == 2) return b.Right - 1 - p.X;
+            return b.Bottom - 1 - p.Y;
+        }
+
+        void SetPollMs(int ms)
+        {
+            if (Math.Abs(collapseTimer.Interval.TotalMilliseconds - ms) > 1)
+                collapseTimer.Interval = TimeSpan.FromMilliseconds(ms);
+        }
+
         // satu kali cek (dari HoverPoll) untuk mode Auto-hide. true = sudah ditangani.
         bool AutoHidePoll(bool busy)
         {
             if (Prefs.DockMode != 2) return false;
             if (compact) SetCompact(false);
-            if (busy || dragArmed || dragging || reOn || reSettling) { lastNear = DateTime.Now; SetAutoHidden(false); return true; }
+            if (busy || dragArmed || dragging || reOn || reSettling) { lastNear = DateTime.Now; SetAutoHidden(false); SetPollMs(150); return true; }
             if (autoHidden)
             {
-                if (CursorAtEdge()) { lastNear = DateTime.Now; SetAutoHidden(false); }
+                int dist = CursorEdgeDist();
+                if (dist <= 2) { lastNear = DateTime.Now; SetAutoHidden(false); SetPollMs(150); }
+                else SetPollMs(dist <= 80 ? 70 : 250);       // adaptif: cepat saat mendekati tepi, hemat saat jauh
                 return true;
             }
+            SetPollMs(150);
             if (CursorNear() || CursorAtEdge()) { lastNear = DateTime.Now; return true; }
             // baru muncul: beri waktu kursor naik ke dock; setelah itu sembunyi 0,7 detik sesudah kursor pergi
             if ((DateTime.Now - lastNear).TotalMilliseconds > 700 && (DateTime.Now - revealedAt).TotalMilliseconds > 900)
@@ -9670,8 +10403,9 @@ namespace SlideDock
             }
             EndPeek(true);                                          // kursor pergi sebelum jeda habis: notch kembali
             peekHold = false;
-            if (!Prefs.NotchOn) SetCompact(false);                     // notch dimatikan / mode Fixed: dock selalu penuh
-            else if ((DateTime.Now - lastNear).TotalMilliseconds > 700) SetCompact(true);
+            if (!Prefs.NotchOn) { SetCompact(false); SetPollMs(350); } // notch dimatikan / mode Fixed: poll lebih jarang
+            else if ((DateTime.Now - lastNear).TotalMilliseconds > 700) { SetCompact(true); SetPollMs(220); }
+            else SetPollMs(150);
         }
 
         void EndPeek(bool shrink)
@@ -10027,6 +10761,7 @@ namespace SlideDock
         }
 
         public Point ClockCenter() { return CenterOnScreen(clockTile); }
+        public Point SysCenter() { return CenterOnScreen(sysTile); }
 
         // kotak dock penuh di layar (DIP): patokan posisi popup
         public Rect SurfaceRect()
@@ -10158,6 +10893,47 @@ namespace SlideDock
             return Left + p.X;
         }
 
+        FrameworkElement MakeSysMon()
+        {
+            Border t = NewTile();
+            sysTile = t;
+            t.Padding = new Thickness(8, 0, 8, 0);
+            if (Layout.V) { t.Height = double.NaN; t.Padding = new Thickness(2, 6, 2, 6); }
+            StackPanel sp = new StackPanel();
+            sp.VerticalAlignment = VerticalAlignment.Center;
+            sysCpuText.Foreground = UI.Fg;
+            sysCpuText.FontSize = Layout.V ? 10.5 : 11.5;
+            sysCpuText.FontWeight = FontWeights.SemiBold;
+            sysCpuText.FontFamily = UI.Text;
+            sysCpuText.TextAlignment = TextAlignment.Center;
+            sysCpuText.Text = Layout.V ? "0%" : "CPU 0%";
+            sysRamText.Foreground = UI.Ink(0xB0);
+            sysRamText.FontSize = Layout.V ? 9.5 : 10.5;
+            sysRamText.FontFamily = UI.Text;
+            sysRamText.TextAlignment = TextAlignment.Center;
+            sysRamText.Text = Layout.V ? "0%" : "RAM 0%";
+            sp.Children.Add(sysCpuText);
+            sp.Children.Add(sysRamText);
+            t.Child = sp;
+            sysTip.Text = "System Monitor";
+            UI.Tip(t, sysTip);
+            t.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; if (OnSysMon != null) OnSysMon(); };
+            return t;
+        }
+
+        void UpdateSysMon()
+        {
+            if (sysTile == null || !Prefs.Shows("sys")) return;
+            SysPerf.SampleGlobal();
+            string c = Layout.V ? (SysPerf.LastCpuPct + "%") : ("CPU " + SysPerf.LastCpuPct + "%");
+            string r = Layout.V ? (SysPerf.LastRamPct + "%") : ("RAM " + SysPerf.LastRamPct + "%");
+            if (sysCpuText.Text != c) sysCpuText.Text = c;
+            if (sysRamText.Text != r) sysRamText.Text = r;
+            sysTip.Text = "System Monitor  \u00B7  CPU " + SysPerf.LastCpuPct + "%  \u00B7  RAM " + SysPerf.LastRamPct + "% (" +
+                SysPerf.LastRamUsedGb.ToString("0.0", CultureInfo.InvariantCulture) + " / " +
+                SysPerf.LastRamTotalGb.ToString("0.0", CultureInfo.InvariantCulture) + " GB)";
+        }
+
         FrameworkElement MakeClock()
         {
             Border t = NewTile();
@@ -10209,6 +10985,7 @@ namespace SlideDock
             return eth ? "eth" : "none";
         }
 
+        bool? lastHasBat;
         void UpdateStatus()
         {
             string kind = NetKind();
@@ -10221,7 +10998,7 @@ namespace SlideDock
 
             WF.PowerStatus ps = WF.SystemInformation.PowerStatus;
             bool hasBat = (ps.BatteryChargeStatus & WF.BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent <= 1.0f;
-            ApplyContents();                                    // baterai tampil hanya bila ada & tidak disembunyikan
+            if (lastHasBat != hasBat) { lastHasBat = hasBat; ApplyContents(); }   // hanya perbarui visibilitas bila status baterai berubah
             if (hasBat)
             {
                 int pct = (int)Math.Round(ps.BatteryLifePercent * 100);
@@ -10921,6 +11698,7 @@ namespace SlideDock
             if (hiddenForFullscreen) return;
             KeepOnTop();
             UpdateItems();
+            if (tick % 2 == 0) UpdateSysMon();
             if (tick % 5 == 0) { UpdateBin(); UpdateStatus(); }
             else if (!compact) UpdateVolume();
         }
@@ -11395,6 +12173,7 @@ namespace SlideDock
                 CalendarPop cal = new CalendarPop();
                 TrayPop trayPop = new TrayPop();
                 QuickPop quick = new QuickPop();
+                SysMonPop sysMon = new SysMonPop();
                 cal.OnNotifications = delegate { WinKeyHook.SendWinCombo(0x4E); };
                 double sysScale;
                 using (DR.Graphics g = DR.Graphics.FromHwnd(IntPtr.Zero)) sysScale = g.DpiX / 96.0;
@@ -11416,7 +12195,7 @@ namespace SlideDock
                     foreach (DockWindow d in docks) if (d.Device == sc.DeviceName) return d;
                     return dock;
                 };
-                Popover[] pops = new Popover[] { start, search, cal, trayPop, quick };
+                Popover[] pops = new Popover[] { start, search, cal, trayPop, quick, sysMon };
 
                 // tutup popup lain; klik tombol yang sama saat popup terbuka = tutup (tidak dibuka lagi)
                 Func<Popover, bool> switchTo = delegate(Popover target)
@@ -11445,6 +12224,7 @@ namespace SlideDock
                         if (switchTo(quick)) quick.ShowAt(mode, cx, d.SurfaceTop);
                     };
                     d.OnClock = delegate { use(d); if (switchTo(cal)) cal.ShowAt(d.ClockCenter(), d.SurfaceTop); };
+                    d.OnSysMon = delegate { use(d); if (switchTo(sysMon)) sysMon.ShowAt(d.SysCenter(), d.SurfaceTop); };
                     d.OnDockMoved = delegate(DockWindow moved) { foreach (DockWindow x in docks) if (x != moved) x.ApplySlide(true); };
                     d.OnTray = delegate { use(d); if (switchTo(trayPop)) trayPop.ShowAt(d.TrayLeft(), d.SurfaceTop); };
                     d.AnyPopupOpen = delegate { if (cur != d) return false; foreach (Popover p in pops) if (p.IsOpen) return true; return false; };
@@ -11757,7 +12537,7 @@ namespace SlideDock
                     string[][] parts = new string[][] {
                         new string[] { "start", "Start button" }, new string[] { "search", "Search" }, new string[] { "bin", "Recycle Bin" },
                         new string[] { "wifi", "Wi-Fi" }, new string[] { "volume", "Volume" }, new string[] { "battery", "Battery" },
-                        new string[] { "clock", "Clock & calendar" } };
+                        new string[] { "sys", "System monitor" }, new string[] { "clock", "Clock & calendar" } };
                     foreach (string[] p in parts)
                     {
                         string key = p[0];
