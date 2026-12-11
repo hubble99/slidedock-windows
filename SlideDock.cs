@@ -1906,6 +1906,7 @@ namespace SlideDock
         }
         protected List<Border> Cards;
         public static Rect Scr = new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
+        public static double TargetScale = 1;     // skala DPI monitor tujuan (agar popup tidak meleset saat pindah monitor beda DPI)
         double anchorRight = -1;
         protected bool AnchorRight;
         protected bool AnchorCenter;
@@ -2041,6 +2042,15 @@ namespace SlideDock
             ApplySurface(false);
         }
 
+        // terapkan koordinat DIP monitor tujuan ke properti Left/Top WPF (kompensasi bila DPI popup belum berpindah)
+        void SetWpfPos(double x, double y)
+        {
+            double ds = DeviceScale();
+            double ratio = (TargetScale > 0 && ds > 0) ? (TargetScale / ds) : 1.0;
+            Left = x * ratio;
+            Top = y * ratio;
+        }
+
         // popup yang sedang terbuka pindah ke tengah titik lain (mis. ikon dock lain yang diklik)
         protected void Reanchor(Point center)
         {
@@ -2052,8 +2062,8 @@ namespace SlideDock
             if (Layout.V)
             {
                 Point sp = SidePlace(new Size(ActualWidth, ActualHeight), false);
-                Left = sp.X;
-                Top = sp.Y;
+                MoveNow(sp.X, sp.Y);
+                SetWpfPos(sp.X, sp.Y);
                 curPos = sp;
                 if (slidePending) slideTarget = sp;
                 UpdateLayout();
@@ -2234,6 +2244,13 @@ namespace SlideDock
             BeginAnimation(Window.OpacityProperty, null);
             Opacity = 0;
             Show();
+            // bila monitor tujuan punya DPI berbeda dari posisi popup sebelumnya, pindahkan dulu ke monitor
+            // tujuan dalam piksel fisik agar Windows langsung mengirim WM_DPICHANGED sebelum layout dihitung
+            if (TargetScale > 0 && Math.Abs(DeviceScale() - TargetScale) > 0.01)
+            {
+                MoveNow(Scr.Left + 8, Scr.Top + 8);
+                UpdateLayout();
+            }
             UpdateLayout();
             Size sz = new Size(ActualWidth, ActualHeight);
             Point p = place(sz);
@@ -2241,16 +2258,16 @@ namespace SlideDock
             // place() memakai dockTop - tinggi + 6 (cadangan bila posisi dock belum diketahui)
             if (Layout.V) p = SidePlace(sz, false);
             else p = new Point(ClampX(p.X, sz.Width), BottomY(sz.Height, p.Y + sz.Height - 6));
-            Left = p.X;
+            MoveNow(p.X, p.Y);
+            SetWpfPos(p.X, p.Y);
             double target = p.Y;
-            Top = target;
             UpdateLayout();
-            Left = p.X;          // ulang: bila popup pindah ke monitor dengan skala lain
-            Top = target;
+            MoveNow(p.X, target);
+            SetWpfPos(p.X, target);
             UpdateLayout();
             anchorBottom = target + ActualHeight;
-            anchorRight = AnchorRight ? Left + ActualWidth : -1;
-            anchorCenter = AnchorCenter ? Left + ActualWidth / 2 : -1;
+            anchorRight = AnchorRight ? p.X + ActualWidth : -1;
+            anchorCenter = AnchorCenter ? p.X + ActualWidth / 2 : -1;
             ApplySurface();
             shownAt = DateTime.Now;
             // geser masuk dari arah dock (bawah, atau samping untuk dock kiri/kanan), tanpa fade:
@@ -2298,8 +2315,8 @@ namespace SlideDock
         {
             IntPtr h = new WindowInteropHelper(this).Handle;
             curPos = new Point(x, y);
-            if (h == IntPtr.Zero) { Left = x; Top = y; return; }
-            double k = DeviceScale();
+            if (h == IntPtr.Zero) { SetWpfPos(x, y); return; }
+            double k = TargetScale > 0 ? TargetScale : DeviceScale();
             SetWindowPos(h, IntPtr.Zero, (int)Math.Round(x * k), (int)Math.Round(y * k), 0, 0, 0x0001 | 0x0004 | 0x0010);
         }
 
@@ -2321,8 +2338,8 @@ namespace SlideDock
                 MoveNow(from.X + (to.X - from.X) * e, from.Y + (to.Y - from.Y) * e);
                 if (t < 1) return;
                 CompositionTarget.Rendering -= step;
-                Left = to.X;
-                Top = to.Y;
+                MoveNow(to.X, to.Y);
+                SetWpfPos(to.X, to.Y);
                 if (done != null) done();
             };
             CompositionTarget.Rendering += step;
@@ -12188,7 +12205,7 @@ namespace SlideDock
                 DockWindow dock = docks[0];
                 DockWindow cur = dock;
                 Action<DockWindow> wire = null;                                   // diisi di bawah
-                Action<DockWindow> use = delegate(DockWindow d) { cur = d; Popover.Scr = d.ScreenDip; Popover.SideGap = d.SurfaceExtent; Popover.DockSpan = d.SurfaceRect(); };
+                Action<DockWindow> use = delegate(DockWindow d) { cur = d; Popover.Scr = d.ScreenDip; Popover.TargetScale = d.ScreenScale > 0 ? d.ScreenScale : 1; Popover.SideGap = d.SurfaceExtent; Popover.DockSpan = d.SurfaceRect(); };
                 Func<DockWindow> dockAtCursor = delegate
                 {
                     WF.Screen sc = WF.Screen.FromPoint(WF.Control.MousePosition);
