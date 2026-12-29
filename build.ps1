@@ -56,6 +56,11 @@ if ($sdk -and -not $NoSdk) {
 
 $cscArgs = @($refs | ForEach-Object { "/r:$_" })
 if (Test-Path "$here\assets\SlideDock.ico") { $cscArgs += "/win32icon:$here\assets\SlideDock.ico" }
+if (Test-Path "$here\assets\fonts") {
+  foreach ($ff in (Get-ChildItem "$here\assets\fonts\*.ttf" -ErrorAction SilentlyContinue)) {
+    $cscArgs += "/resource:$($ff.FullName),SlideDock.Fonts.$($ff.Name)"
+  }
+}
 & "$fw\csc.exe" /nologo /codepage:65001 /target:winexe "/win32manifest:$here\app.manifest" /optimize+ "/out:$Out" @cscArgs "$here\SlideDock.cs" $info
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 "Build OK: $Out (v$version)"

@@ -372,9 +372,36 @@ namespace SlideDock
         // ---- tampilan kecil ----
         public static bool Clock12 { get { return Get("clock12", 0) != 0; } set { Set("clock12", value ? 1 : 0); } }
         public static bool ShowDate { get { return Get("showdate", 1) != 0; } set { Set("showdate", value ? 1 : 0); } }
+        // tampilan jam di dock: 0 = jam & tanggal, 1 = jam saja, 2 = tanggal saja
+        public static int DockClock
+        {
+            get
+            {
+                int v = Get("dockclock", -1);
+                if (v >= 0 && v <= 2) return v;
+                return ShowDate ? 0 : 1;
+            }
+            set { Set("dockclock", value); ShowDate = value != 1; }
+        }
         public static bool BatteryPct { get { return Get("batterypct", 1) != 0; } set { Set("batterypct", value ? 1 : 0); } }
         // penanda app terbuka: 0 = garis (aktif panjang), 1 = titik, 2 = tidak ada
         public static int Indicator { get { return Get("indicator", 0); } set { Set("indicator", value); } }
+
+        // ---- widget jam terpisah (mini pill) ----
+        public static bool ClockOn { get { return Get("clockon", 0) != 0; } set { Set("clockon", value ? 1 : 0); } }
+        // 0 = mengambang bebas, 1 = nempel di tepi atas (bisa digeser horizontal)
+        public static int ClockPlace { get { return Get("clockplace", 0); } set { Set("clockplace", value); } }
+        // 0 = always on top, 1 = behind windows (layer desktop)
+        public static int ClockLayer { get { return Get("clocklayer", 0); } set { Set("clocklayer", value); } }
+        // 0 = Space Grotesk, 1 = Doto (Smoked OLED), 2 = Fraunces
+        public static int ClockFont
+        {
+            get { int v = Get("clockfont", 0); return v >= 0 && v <= 2 ? v : 0; }
+            set { Set("clockfont", value >= 0 && value <= 2 ? value : 0); }
+        }
+        public static int ClockFloatX { get { return Get("clockfx", int.MinValue); } set { Set("clockfx", value); } }
+        public static int ClockFloatY { get { return Get("clockfy", int.MinValue); } set { Set("clockfy", value); } }
+        public static int ClockTopX { get { return Get("clocktx", int.MinValue); } set { Set("clocktx", value); } }
     }
 
     static class Launcher
@@ -1910,6 +1937,9 @@ namespace SlideDock
         double anchorRight = -1;
         protected bool AnchorRight;
         protected bool AnchorCenter;
+        protected bool freeAnchor;
+        Rect freeRect;
+        bool freeAbove;
         double anchorCenter = -1;
         public DateTime HiddenAt = DateTime.MinValue;
 
@@ -1968,23 +1998,34 @@ namespace SlideDock
             IsVisibleChanged += delegate { if (!IsVisible) CancelPress(); };
             SizeChanged += delegate
             {
-                if (!IsOpen || anchorBottom < 0) return;
+                if (!IsOpen || (!freeAnchor && anchorBottom < 0)) return;
                 if (slidePending)
                 {
                     // ukuran berubah sebelum animasi buka dimulai (mis. isi baru dimuat saat dibuka ulang):
                     // perbarui tujuan animasi, jangan meluncur ke posisi lama yang dihitung dari ukuran lama
-                    Point np = Layout.V ? SidePlace(new Size(ActualWidth, ActualHeight), true) : AnchoredPoint(slideTarget.X);
+                    Point np = freeAnchor ? FreePoint(new Size(ActualWidth, ActualHeight))
+                        : Layout.V ? SidePlace(new Size(ActualWidth, ActualHeight), true) : AnchoredPoint(slideTarget.X);
                     slideTarget = np;
                     Left = np.X;
                     Top = np.Y;
                     UpdateLayout();
                     ApplySurface(false);
-                    Point f = SlideOffset(np, SlideDistance);
+                    Point f = OpenOffset(np, SlideDistance);
                     MoveNow(f.X, f.Y);
                     return;
                 }
                 BeginAnimation(Window.TopProperty, null);
                 ++glideGen;                   // ukuran berubah di tengah animasi: langsung ke posisi akhir
+                if (freeAnchor)
+                {
+                    Point fp = FreePoint(new Size(ActualWidth, ActualHeight));
+                    Left = fp.X;
+                    Top = fp.Y;
+                    curPos = fp;
+                    UpdateLayout();
+                    ApplySurface(false);
+                    return;
+                }
                 if (Layout.V)
                 {
                     Point sp2 = SidePlace(new Size(ActualWidth, ActualHeight), true);
@@ -2235,9 +2276,79 @@ namespace SlideDock
             return rtb;
         }
 
+        Point FreePoint(Size s)
+        {
+            double cx = freeRect.Left + freeRect.Width / 2;
+            double x = ClampX(cx - s.Width / 2, s.Width);
+            double belowY = freeRect.Bottom + Gap - Inset(3);
+            double aboveY = freeRect.Top - Gap + Inset(0) - s.Height;
+            double cardBottomBelow = belowY + s.Height - Inset(0);
+            if (cardBottomBelow <= Scr.Bottom - Pad || aboveY < Scr.Top + Pad - Inset(3))
+            {
+                freeAbove = false;
+                return new Point(x, ClampY(belowY, s.Height));
+            }
+            freeAbove = true;
+            return new Point(x, ClampY(aboveY, s.Height));
+        }
+
+        Point OpenOffset(Point p, double d)
+        {
+            if (freeAnchor) return new Point(p.X, p.Y + (freeAbove ? d : -Math.Min(d, 18)));
+            return SlideOffset(p, d);
+        }
+
+        protected void SlideInFree(Rect anchor)
+        {
+            MenuCloser.CloseAll();
+            freeAnchor = true;
+            freeRect = anchor;
+            closing = false;
+            ++glideGen;
+            BeginAnimation(Window.TopProperty, null);
+            BeginAnimation(Window.OpacityProperty, null);
+            Opacity = 0;
+            Show();
+            if (TargetScale > 0 && Math.Abs(DeviceScale() - TargetScale) > 0.01)
+            {
+                MoveNow(Scr.Left + 8, Scr.Top + 8);
+                UpdateLayout();
+            }
+            UpdateLayout();
+            Point p = FreePoint(new Size(ActualWidth, ActualHeight));
+            heldLeft = double.NaN;
+            anchorBottom = -1;
+            anchorRight = -1;
+            anchorCenter = -1;
+            MoveNow(p.X, p.Y);
+            SetWpfPos(p.X, p.Y);
+            UpdateLayout();
+            ApplySurface();
+            shownAt = DateTime.Now;
+            Point from = OpenOffset(p, SlideDistance);
+            slideTarget = p;
+            slidePending = true;
+            MoveNow(from.X, from.Y);
+            Opacity = 1;
+            Activate();
+            int ticks = 0, gen = ++openGen;
+            EventHandler onFrame = null;
+            onFrame = delegate
+            {
+                if (++ticks < 2) return;
+                CompositionTarget.Rendering -= onFrame;
+                if (gen != openGen) return;
+                slidePending = false;
+                if (closing || !IsVisible) return;
+                Glide(OpenOffset(slideTarget, SlideDistance), slideTarget, 240, false, null);
+            };
+            CompositionTarget.Rendering += onFrame;
+        }
+
         protected void SlideIn(Func<Size, Point> place)
         {
             MenuCloser.CloseAll();
+            freeAnchor = false;
             closing = false;
             ++glideGen;                       // hentikan animasi tutup yang mungkin masih berjalan
             BeginAnimation(Window.TopProperty, null);
@@ -2354,9 +2465,9 @@ namespace SlideDock
             ++openGen;
             BeginAnimation(Window.TopProperty, null);
             BeginAnimation(Window.OpacityProperty, null);
-            // geser turun (atau kembali ke arah dock) lalu sembunyikan
+            // geser turun (atau kembali ke arah dock / pil jam) lalu sembunyikan
             Point cur = curPos;
-            Glide(cur, SlideOffset(cur, SlideDistance), 170, true, delegate
+            Glide(cur, OpenOffset(cur, SlideDistance), 170, true, delegate
             {
                 if (!closing) return;            // sudah dibuka lagi di tengah animasi
                 // jendela transparan menyimpan gambar terakhirnya & menampilkannya lagi sesaat ketika dibuka ulang.
@@ -7926,7 +8037,7 @@ namespace SlideDock
         // tapi di layar yang kurang tinggi (< 980) tetap berdampingan supaya tidak melewati layar.
         void ArrangeCards()
         {
-            bool v = Layout.V && Popover.Scr.Height >= 980;
+            bool v = !freeAnchor && Layout.V && Popover.Scr.Height >= 980;
             if (arrangedV == v) return;
             arrangedV = v;
             two.RowDefinitions.Clear();
@@ -8203,6 +8314,7 @@ namespace SlideDock
         public void ShowAt(Point clock, double dockTop)
         {
             if (IsOpen) return;
+            freeAnchor = false;
             SideAnchor = clock.Y;
             month = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
             selected = DateTime.Today;
@@ -8216,6 +8328,26 @@ namespace SlideDock
             Render();
             AnchorCenter = true;
             SlideIn(delegate(Size s) { return new Point(AlongX(s.Width, clock.X), dockTop - s.Height + 6); });
+        }
+
+        public void ShowFromAnchor(Rect anchor, Rect scrDip, double scale)
+        {
+            if (IsOpen) return;
+            Popover.Scr = scrDip;
+            Popover.TargetScale = scale > 0 ? scale : 1;
+            freeAnchor = true;
+            month = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
+            selected = DateTime.Today;
+            CalData.Refresh(Dispatcher, false);
+            arrangedV = null;
+            ArrangeCards();
+            notifScroll.MaxHeight = notifMax;
+            title.Text = Cap(DateTime.Today.ToString("dddd, d MMMM yyyy", Id));
+            ArrangeCards();
+            LoadNotifs();
+            Render();
+            AnchorCenter = true;
+            SlideInFree(anchor);
         }
     }
 
@@ -9634,6 +9766,7 @@ namespace SlideDock
     class DockWindow : Window
     {
         public Action OnToggle, OnDoubleClick, OnFullscreen, OnSearch, OnPower, OnClock, OnTray, OnSysMon;
+        public Action<bool> OnFullscreenChanged;
         public Action<string> OnQuick;      // "wifi", "sound" atau "battery": ikon status mana yang diklik
         public bool HotkeyOk;
         public double SurfaceTop
@@ -9878,7 +10011,13 @@ namespace SlideDock
             Vis(notchSep, bat);
             batRing.ShowNumber = Prefs.BatteryPct;
             notchRing.ShowNumber = Prefs.BatteryPct;
-            Vis(clockDate, Prefs.ShowDate);
+            int dc = Prefs.DockClock;
+            bool dateOnly = dc == 2;
+            Vis(clockTime, !dateOnly);
+            Vis(clockDate, dc != 1);
+            clockDate.Foreground = dateOnly ? UI.Fg : UI.Ink(0xB0);
+            clockDate.FontWeight = dateOnly ? FontWeights.SemiBold : FontWeights.Normal;
+            clockDate.FontSize = dateOnly ? (Layout.V ? 11 : 12.5) : (Layout.V ? 9.5 : 10.5);
         }
 
         void UpdateClock()
@@ -10161,7 +10300,7 @@ namespace SlideDock
         bool shaped;
         System.Windows.Shapes.Path fullShape, fullGloss, notchShape, notchGloss;
 
-        static Geometry FlareGeometry(double W, double H, double r, double f)
+        internal static Geometry FlareGeometry(double W, double H, double r, double f)
         {
             if (W < 2 * (f + r) || H < r + f) return Geometry.Empty;
             string inv = "F0 M 0,{1} C {7},{1} {2},{8} {2},{3} L {2},{4} C {2},{9} {10},0 {5},0 L {11},0 C {12},0 {13},{9} {13},{4} L {13},{3} C {13},{8} {14},{1} {0},{1} Z";
@@ -10674,7 +10813,7 @@ namespace SlideDock
         {
             bool moving = false;
             int mag = Prefs.Magnify;                                  // 0 mati, 1 halus, 2 kuat
-            double peak = mag == 0 ? 0 : mag == 1 ? 0.22 : 0.5, sigma = mag == 1 ? 44 : 38;
+            double peak = mag == 0 ? 0 : mag == 1 ? 0.22 : 0.5, sigma = mag == 1 ? 34 : 28;
             foreach (UIElement c in itemsPanel.Children)
             {
                 FrameworkElement fe = c as FrameworkElement;
@@ -10708,7 +10847,7 @@ namespace SlideDock
             Border b = new Border();
             b.Width = Layout.V ? 28 : 1;
             b.Height = Layout.V ? 1 : 28;
-            b.Margin = Layout.V ? new Thickness(0, 6, 0, 6) : new Thickness(6, 0, 6, 0);
+            b.Margin = Layout.V ? new Thickness(0, 4, 0, 4) : new Thickness(4, 0, 4, 0);
             b.Background = UI.Ink(0x40);
             return b;
         }
@@ -10718,8 +10857,8 @@ namespace SlideDock
         Border NewTile(bool hover)
         {
             Border t = new Border();
-            t.MinWidth = 46;
-            t.Height = 50;
+            t.MinWidth = Layout.V ? 46 : 38;
+            t.Height = Layout.V ? 38 : 50;
             t.Margin = Layout.V ? new Thickness(0, 1, 0, 1) : new Thickness(1, 0, 1, 0);
             t.CornerRadius = new CornerRadius(12);
             t.Background = Brushes.Transparent;
@@ -10812,7 +10951,7 @@ namespace SlideDock
             updateDot.BorderThickness = new Thickness(1.5);
             updateDot.HorizontalAlignment = HorizontalAlignment.Right;
             updateDot.VerticalAlignment = VerticalAlignment.Top;
-            updateDot.Margin = new Thickness(0, 9, 7, 0);
+            updateDot.Margin = Layout.V ? new Thickness(0, 4, 9, 0) : new Thickness(0, 10, 5, 0);
             updateDot.Visibility = Visibility.Collapsed;
             updateDot.IsHitTestVisible = false;
             sg.Children.Add(updateDot);
@@ -10896,15 +11035,15 @@ namespace SlideDock
             if (Layout.V)
             {
                 b.Width = 38;
-                b.MinHeight = 34;
-                b.Padding = new Thickness(0, 5, 0, 5);
+                b.MinHeight = 30;
+                b.Padding = new Thickness(0, 4, 0, 4);
                 b.Margin = new Thickness(0, 1, 0, 1);
             }
             else
             {
                 b.Height = 38;
-                b.MinWidth = 34;
-                b.Padding = new Thickness(5, 0, 5, 0);
+                b.MinWidth = 30;
+                b.Padding = new Thickness(4, 0, 4, 0);
                 b.Margin = new Thickness(1, 0, 1, 0);
             }
             UI.Hover(b, 0x30);
@@ -11217,7 +11356,9 @@ namespace SlideDock
         FrameworkElement MakeItem(DockItem it)
         {
             Border t = NewTile();
-            t.Width = 48;
+            if (Layout.V) { t.Width = 46; t.Height = 38; }
+            else { t.Width = 38; }
+            t.Margin = new Thickness(0);
             t.MouseEnter += delegate { t.Background = Brushes.Transparent; };   // tanpa kotak abu-abu, cukup efek membesar
             // hover sebentar di app yang berjalan = tampilkan preview semua jendelanya
             t.MouseEnter += delegate
@@ -11862,11 +12003,13 @@ namespace SlideDock
             {
                 hiddenForFullscreen = true;
                 if (OnFullscreen != null) OnFullscreen();
+                if (OnFullscreenChanged != null) OnFullscreenChanged(true);
                 Hide();
             }
             else if (!fs && hiddenForFullscreen)
             {
                 hiddenForFullscreen = false;
+                if (OnFullscreenChanged != null) OnFullscreenChanged(false);
                 Show();
             }
             if (hiddenForFullscreen) return;
@@ -12208,6 +12351,915 @@ namespace SlideDock
         }
     }
 
+    // pemuat font OFL tertanam di SlideDock.exe (diekstrak sekali ke %APPDATA%\SlideDock\fonts\)
+    static class ClockFonts
+    {
+        static readonly string[] Files = new string[] { "SpaceGrotesk.ttf", "Doto.ttf", "Fraunces.ttf" };
+        static readonly FontFamily[] fams = new FontFamily[3];
+        static readonly FontWeight[] weights = new FontWeight[3];
+        static readonly bool[] loaded = new bool[3];
+
+        public static void Load(int idx, out FontFamily family, out FontWeight weight)
+        {
+            if (idx < 0 || idx >= Files.Length) idx = 0;
+            if (!loaded[idx])
+            {
+                loaded[idx] = true;
+                fams[idx] = UI.Text;
+                weights[idx] = FontWeights.SemiBold;
+                try
+                {
+                    string file = Files[idx];
+                    string dir = System.IO.Path.Combine(Store.Dir, "fonts");
+                    string path = System.IO.Path.Combine(dir, file);
+                    System.Reflection.Assembly asm = System.Reflection.Assembly.GetExecutingAssembly();
+                    using (Stream s = asm.GetManifestResourceStream("SlideDock.Fonts." + file))
+                    {
+                        if (s != null)
+                        {
+                            Directory.CreateDirectory(dir);
+                            if (!File.Exists(path) || new FileInfo(path).Length != s.Length)
+                            {
+                                using (FileStream fs = File.Create(path)) s.CopyTo(fs);
+                            }
+                        }
+                    }
+                    if (File.Exists(path))
+                    {
+                        foreach (FontFamily fm in Fonts.GetFontFamilies(path))
+                        {
+                            fams[idx] = fm;
+                            foreach (Typeface tf in fm.GetTypefaces()) { weights[idx] = tf.Weight; break; }
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            family = fams[idx];
+            weight = weights[idx];
+        }
+    }
+
+    // ================= widget jam terpisah (squircle & OLED Doto) =================
+    class ClockWidget : Window
+    {
+        public Action<Rect, Rect, double> OnClick;   // (anchorDip, screenDip, screenScale)
+        public Action OnChanged;
+
+        const double AnimPad = 8;                    // ruang transparan untuk animasi hover/bounce agar tidak terpotong
+        const double Flare = 8;
+        const double TopRadius = 10;
+        const double FloatRadius = 10;
+        static readonly string[] FontNames = new string[] { "Space Grotesk", "Doto", "Fraunces" };
+        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_NOOWNERZORDER = 0x0200;
+        const int WM_WINDOWPOSCHANGING = 0x0046;
+        const int WM_DPICHANGED = 0x02E0;
+
+        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct WINDOWPOS
+        {
+            public IntPtr hwnd;
+            public IntPtr hwndInsertAfter;
+            public int x, y, cx, cy;
+            public uint flags;
+        }
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+
+        readonly Grid outer = new Grid();
+        readonly Grid pillHost = new Grid();
+        readonly System.Windows.Shapes.Path bgShape = new System.Windows.Shapes.Path();
+        readonly System.Windows.Shapes.Path glossShape = new System.Windows.Shapes.Path();
+        readonly System.Windows.Shapes.Path innerStrokeShape = new System.Windows.Shapes.Path();
+        readonly System.Windows.Shapes.Path strokeShape = new System.Windows.Shapes.Path();
+        readonly StackPanel timeRow = new StackPanel();
+        readonly TextBlock hourText = new TextBlock();
+        readonly TextBlock colonText = new TextBlock();
+        readonly TextBlock minText = new TextBlock();
+        readonly TextBlock ampmText = new TextBlock();
+        readonly ScaleTransform pillScale = new ScaleTransform(1, 1);
+        readonly DispatcherTimer minuteTimer = new DispatcherTimer();
+
+        IntPtr hwnd;
+        bool fullscreenHidden;
+        bool isDragging, dragMoved, isHover, isPressed;
+        DateTime pressAt;
+        POINT dragStartCursor, dragStartWin;
+        Size lastShapeSize;
+        int lastShapePlace = -1;
+        bool lastShapeDoto;
+        bool colonAnimating;
+        EventHandler timeChangedHandler;
+        Microsoft.Win32.PowerModeChangedEventHandler powerHandler;
+        bool hookedEvents;
+        double currentScale = 1;
+
+        bool IsDoto() { return Prefs.ClockFont == 1; }
+
+        public ClockWidget()
+        {
+            Title = "SlideDock Clock";
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.WidthAndHeight;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
+
+            pillHost.Cursor = Cursors.Hand;
+            pillHost.Background = Brushes.Transparent;
+            pillHost.RenderTransform = pillScale;
+
+            Canvas shapeLayer = new Canvas();
+            shapeLayer.Children.Add(bgShape);
+            glossShape.IsHitTestVisible = false;
+            shapeLayer.Children.Add(glossShape);
+            innerStrokeShape.IsHitTestVisible = false;
+            shapeLayer.Children.Add(innerStrokeShape);
+            strokeShape.IsHitTestVisible = false;
+            shapeLayer.Children.Add(strokeShape);
+            pillHost.Children.Add(shapeLayer);
+
+            timeRow.Orientation = Orientation.Horizontal;
+            timeRow.VerticalAlignment = VerticalAlignment.Center;
+            timeRow.HorizontalAlignment = HorizontalAlignment.Center;
+            timeRow.IsHitTestVisible = false;
+
+            colonText.Text = ":";
+            foreach (TextBlock tb in new TextBlock[] { hourText, colonText, minText, ampmText })
+            {
+                tb.Foreground = UI.Fg;
+                tb.VerticalAlignment = VerticalAlignment.Center;
+                System.Windows.Documents.Typography.SetNumeralAlignment(tb, FontNumeralAlignment.Tabular);
+            }
+            ampmText.Margin = new Thickness(4, 1, 0, 0);
+            ampmText.Foreground = UI.Ink(0xCC);
+            timeRow.Children.Add(hourText);
+            timeRow.Children.Add(colonText);
+            timeRow.Children.Add(minText);
+            timeRow.Children.Add(ampmText);
+            pillHost.Children.Add(timeRow);
+
+            outer.Children.Add(pillHost);
+            Content = outer;
+
+            pillHost.SizeChanged += delegate(object s, SizeChangedEventArgs e)
+            {
+                RebuildShape(e.NewSize, false);
+                if (IsVisible && !isDragging && hwnd != IntPtr.Zero && Prefs.ClockPlace == 1)
+                    RecenterAfterResize();
+            };
+
+            pillHost.MouseEnter += delegate
+            {
+                isHover = true;
+                ApplySurface();
+                if (!isPressed) AnimateHover(true);
+            };
+            pillHost.MouseLeave += delegate
+            {
+                isHover = false;
+                ApplySurface();
+                if (!isPressed) AnimateHover(false);
+            };
+
+            pillHost.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (hwnd == IntPtr.Zero) return;
+                POINT cp; RECT wr;
+                if (!GetCursorPos(out cp) || !GetWindowRect(hwnd, out wr)) return;
+                isDragging = true;
+                dragMoved = false;
+                isPressed = true;
+                pressAt = DateTime.Now;
+                dragStartCursor = cp;
+                dragStartWin = new POINT { X = wr.Left, Y = wr.Top };
+                AnimatePress(true);
+                pillHost.CaptureMouse();
+                e.Handled = true;
+            };
+            pillHost.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (!isDragging || hwnd == IntPtr.Zero) return;
+                POINT cp;
+                if (!GetCursorPos(out cp)) return;
+                int dx = cp.X - dragStartCursor.X;
+                int dy = cp.Y - dragStartCursor.Y;
+                if (!dragMoved && (Math.Abs(dx) >= 5 || Math.Abs(dy) >= 5))
+                {
+                    dragMoved = true;
+                    isPressed = false;
+                    AnimateHover(true);
+                }
+                if (!dragMoved) return;
+                RECT wr;
+                if (!GetWindowRect(hwnd, out wr)) return;
+                int w = wr.Right - wr.Left, h = wr.Bottom - wr.Top;
+                int padPx = PadPx();
+                int nx, ny;
+                if (Prefs.ClockPlace == 1)
+                {
+                    WF.Screen sc = WF.Screen.FromPoint(new DR.Point(cp.X, cp.Y));
+                    DR.Rectangle b = sc.Bounds;
+                    int minX = b.Left - padPx;
+                    int maxX = Math.Max(minX, b.Right - w + padPx);
+                    nx = ClampInt(dragStartWin.X + dx, minX, maxX);
+                    ny = b.Top;
+                }
+                else
+                {
+                    DR.Rectangle vs = WF.SystemInformation.VirtualScreen;
+                    int minX = vs.Left - padPx;
+                    int maxX = Math.Max(minX, vs.Right - w + padPx);
+                    int minY = vs.Top - padPx;
+                    int maxY = Math.Max(minY, vs.Bottom - h + padPx);
+                    nx = ClampInt(dragStartWin.X + dx, minX, maxX);
+                    ny = ClampInt(dragStartWin.Y + dy, minY, maxY);
+                }
+                Native.SetWindowPos(hwnd, IntPtr.Zero, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            };
+            pillHost.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (!isDragging) return;
+                isDragging = false;
+                bool wasPressed = isPressed;
+                isPressed = false;
+                pillHost.ReleaseMouseCapture();
+                if (wasPressed) AnimatePress(false);
+                else AnimateHover(isHover);
+                if (dragMoved)
+                {
+                    SaveCurrentPos();
+                }
+                else if (OnClick != null)
+                {
+                    Rect anchor, scrDip; double scale;
+                    GetAnchorInfo(out anchor, out scrDip, out scale);
+                    OnClick(anchor, scrDip, scale);
+                }
+                e.Handled = true;
+            };
+            pillHost.LostMouseCapture += delegate
+            {
+                isDragging = false;
+                if (isPressed) { isPressed = false; AnimateHover(isHover); }
+            };
+            pillHost.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                OpenMenu();
+                e.Handled = true;
+            };
+
+            minuteTimer.Tick += delegate
+            {
+                UpdateClock();
+                ScheduleNextMinute();
+            };
+
+            timeChangedHandler = delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!IsVisible) return;
+                    UpdateClock();
+                    ScheduleNextMinute();
+                }));
+            };
+            powerHandler = delegate(object s, Microsoft.Win32.PowerModeChangedEventArgs e)
+            {
+                if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!IsVisible) return;
+                    UpdateClock();
+                    ScheduleNextMinute();
+                    EnsureOnScreen();
+                    ApplyLayer();
+                }));
+            };
+
+            SourceInitialized += delegate
+            {
+                hwnd = new WindowInteropHelper(this).Handle;
+                int ex = Native.GetWindowLong(hwnd, Native.GWL_EXSTYLE);
+                Native.SetWindowLong(hwnd, Native.GWL_EXSTYLE, ex | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
+                HwndSource src = HwndSource.FromHwnd(hwnd);
+                if (src != null) src.AddHook(WndProc);
+                if (!hookedEvents)
+                {
+                    hookedEvents = true;
+                    Microsoft.Win32.SystemEvents.TimeChanged += timeChangedHandler;
+                    Microsoft.Win32.SystemEvents.PowerModeChanged += powerHandler;
+                }
+                ApplyLayer();
+            };
+
+            ApplyFont();
+            ApplyContentLayout();
+            ApplyTheme();
+            UpdateClock();
+        }
+
+        public void ApplyFont()
+        {
+            int f = Prefs.ClockFont;
+            FontFamily fam;
+            FontWeight wt;
+            ClockFonts.Load(f, out fam, out wt);
+            double sz = f == 1 ? 15.5 : f == 2 ? 15.0 : 14.5;
+            foreach (TextBlock tb in new TextBlock[] { hourText, colonText, minText })
+            {
+                tb.FontFamily = fam;
+                tb.FontWeight = wt;
+                tb.FontSize = sz;
+            }
+            ampmText.FontFamily = fam;
+            ampmText.FontWeight = wt;
+            ampmText.FontSize = f == 1 ? 11.0 : 10.5;
+            colonText.Margin = f == 1 ? new Thickness(1, 0, 1, 0) : new Thickness(0.5, -1, 0.5, 0);
+            SyncColonBlink();
+        }
+
+        void SyncColonBlink()
+        {
+            bool want = IsVisible && IsDoto();
+            if (want && !colonAnimating)
+            {
+                colonAnimating = true;
+                DoubleAnimation a = new DoubleAnimation(1.0, 0.25, TimeSpan.FromMilliseconds(900));
+                a.AutoReverse = true;
+                a.RepeatBehavior = RepeatBehavior.Forever;
+                a.EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut };
+                colonText.BeginAnimation(UIElement.OpacityProperty, a);
+            }
+            else if (!want && colonAnimating)
+            {
+                colonAnimating = false;
+                colonText.BeginAnimation(UIElement.OpacityProperty, null);
+                colonText.Opacity = 1;
+            }
+        }
+
+        void AnimateScale(double toX, double toY, int ms, IEasingFunction ease)
+        {
+            DoubleAnimation ax = new DoubleAnimation(toX, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+            DoubleAnimation ay = new DoubleAnimation(toY, TimeSpan.FromMilliseconds(ms)) { EasingFunction = ease };
+            pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, ax);
+            pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, ay);
+        }
+
+        void AnimateHover(bool hover)
+        {
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            if (!hover) { AnimateScale(1, 1, 200, ease); return; }
+            if (Prefs.ClockPlace == 1) AnimateScale(1.06, 1.12, 180, ease);
+            else AnimateScale(1.07, 1.07, 180, ease);
+        }
+
+        void AnimatePress(bool down)
+        {
+            if (down)
+            {
+                QuadraticEase ease = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+                if (Prefs.ClockPlace == 1) AnimateScale(0.95, 0.91, 75, ease);
+                else AnimateScale(0.93, 0.93, 75, ease);
+                return;
+            }
+            double held = (DateTime.Now - pressAt).TotalMilliseconds;
+            double rest = Math.Max(0, 75 - held);
+            double tx = !isHover ? 1.0 : (Prefs.ClockPlace == 1 ? 1.06 : 1.07);
+            double ty = !isHover ? 1.0 : (Prefs.ClockPlace == 1 ? 1.12 : 1.07);
+            double sx = Prefs.ClockPlace == 1 ? 0.95 : 0.93;
+            double sy = Prefs.ClockPlace == 1 ? 0.91 : 0.93;
+            BackEase bounce = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.55 };
+            QuadraticEase holdEase = new QuadraticEase { EasingMode = EasingMode.EaseOut };
+
+            DoubleAnimationUsingKeyFrames ax = new DoubleAnimationUsingKeyFrames();
+            DoubleAnimationUsingKeyFrames ay = new DoubleAnimationUsingKeyFrames();
+            if (rest > 0)
+            {
+                ax.KeyFrames.Add(new EasingDoubleKeyFrame(sx, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(rest)), holdEase));
+                ay.KeyFrames.Add(new EasingDoubleKeyFrame(sy, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(rest)), holdEase));
+            }
+            ax.KeyFrames.Add(new EasingDoubleKeyFrame(tx, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(rest + 260)), bounce));
+            ay.KeyFrames.Add(new EasingDoubleKeyFrame(ty, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(rest + 260)), bounce));
+            pillScale.BeginAnimation(ScaleTransform.ScaleXProperty, ax);
+            pillScale.BeginAnimation(ScaleTransform.ScaleYProperty, ay);
+        }
+
+        IntPtr WndProc(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_WINDOWPOSCHANGING && Prefs.ClockLayer == 1 && lParam != IntPtr.Zero)
+            {
+                WINDOWPOS wp = (WINDOWPOS)Marshal.PtrToStructure(lParam, typeof(WINDOWPOS));
+                if ((wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter != HWND_BOTTOM)
+                {
+                    wp.hwndInsertAfter = HWND_BOTTOM;
+                    Marshal.StructureToPtr(wp, lParam, false);
+                }
+            }
+            else if (msg == WM_DPICHANGED && IsVisible)
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    UpdateScale();
+                    RebuildShape(new Size(pillHost.ActualWidth, pillHost.ActualHeight), true);
+                }));
+            }
+            return IntPtr.Zero;
+        }
+
+        static int ClampInt(int v, int lo, int hi)
+        {
+            return v < lo ? lo : v > hi ? hi : v;
+        }
+
+        int PadPx()
+        {
+            return (int)Math.Round(AnimPad * currentScale);
+        }
+
+        void UpdateScale()
+        {
+            PresentationSource ps = PresentationSource.FromVisual(this);
+            if (ps != null && ps.CompositionTarget != null)
+                currentScale = ps.CompositionTarget.TransformToDevice.M11;
+            else
+                currentScale = UI.ScaleOf(WF.Screen.PrimaryScreen);
+            if (currentScale <= 0) currentScale = 1;
+        }
+
+        void ScheduleNextMinute()
+        {
+            minuteTimer.Stop();
+            if (!IsVisible) return;
+            DateTime now = DateTime.Now;
+            int ms = 60000 - (now.Second * 1000 + now.Millisecond) + 60;
+            if (ms < 200) ms = 200;
+            minuteTimer.Interval = TimeSpan.FromMilliseconds(ms);
+            minuteTimer.Start();
+        }
+
+        public void UpdateClock()
+        {
+            DateTime now = DateTime.Now;
+            CultureInfo en = CultureInfo.InvariantCulture;
+            string hh = Prefs.Clock12 ? now.ToString("h", en) : now.ToString("HH", en);
+            string mm = now.ToString("mm", en);
+            if (hourText.Text != hh) hourText.Text = hh;
+            if (minText.Text != mm) minText.Text = mm;
+            if (Prefs.Clock12)
+            {
+                string ap = now.ToString("tt", en);
+                if (ampmText.Text != ap) ampmText.Text = ap;
+                if (ampmText.Visibility != Visibility.Visible) ampmText.Visibility = Visibility.Visible;
+            }
+            else if (ampmText.Visibility != Visibility.Collapsed)
+            {
+                ampmText.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        void ApplyContentLayout()
+        {
+            bool doto = IsDoto();
+            if (Prefs.ClockPlace == 1)
+            {
+                pillHost.Margin = new Thickness(AnimPad, 0, AnimPad, AnimPad);
+                pillHost.RenderTransformOrigin = new Point(0.5, 0.0);
+                timeRow.Margin = doto ? new Thickness(14, 4, 14, 5.5) : new Thickness(12 + Flare, 3.5, 12 + Flare, 5.5);
+            }
+            else
+            {
+                pillHost.Margin = new Thickness(AnimPad);
+                pillHost.RenderTransformOrigin = new Point(0.5, 0.5);
+                timeRow.Margin = doto ? new Thickness(13.5, 5.5, 13.5, 6) : new Thickness(13, 5.5, 13, 6);
+            }
+            RebuildShape(new Size(pillHost.ActualWidth, pillHost.ActualHeight), true);
+        }
+
+        // bentuk top-edge menempel bezel atas: sisi atas terbuka (tanpa garis tepi di y=0)
+        static Geometry TopFlareGeometry(double W, double H, double r, double f, bool closed)
+        {
+            if (W < 2 * (f + r) + 2 || H < r + f + 1) return Geometry.Empty;
+            Func<double, string> n = delegate(double v) { return v.ToString("0.##", CultureInfo.InvariantCulture); };
+            double y0 = closed ? 0 : 0.5;
+            double yb = closed ? H : H - 0.5;
+            string d = string.Format(
+                "M 0,{0} C {1},{0} {2},{3} {2},{4} L {2},{5} C {2},{6} {7},{8} {9},{8} L {10},{8} C {11},{8} {12},{6} {12},{5} L {12},{4} C {12},{3} {13},{0} {14},{0}",
+                n(y0),
+                n(f * 0.55),
+                n(f),
+                n(y0 + f * 0.45),
+                n(y0 + f),
+                n(yb - r),
+                n(yb - r * 0.45),
+                n(f + r * 0.45),
+                n(yb),
+                n(f + r),
+                n(W - f - r),
+                n(W - f - r * 0.45),
+                n(W - f),
+                n(W - f * 0.55),
+                n(W));
+            if (closed) d = "F0 " + d + " Z";
+            return Geometry.Parse(d);
+        }
+
+        // tab OLED khusus Doto di tepi atas: sisi tegak, sudut bawah membulat, atas terbuka
+        static Geometry TopTabGeometry(double W, double H, double r, double inset, bool closed)
+        {
+            double x0 = inset, x1 = W - inset, y0 = 0, y1 = H - inset;
+            if (x1 - x0 <= r * 2 + 1 || y1 - y0 <= r + 1) return Geometry.Empty;
+            Func<double, string> n = delegate(double v) { return v.ToString("0.##", CultureInfo.InvariantCulture); };
+            string d = string.Format(
+                "M {0},{1} L {0},{2} Q {0},{3} {4},{3} L {5},{3} Q {6},{3} {6},{2} L {6},{1}",
+                n(x0), n(y0), n(y1 - r), n(y1), n(x0 + r), n(x1 - r), n(x1));
+            if (closed) d = "F0 " + d + " Z";
+            return Geometry.Parse(d);
+        }
+
+        void RebuildShape(Size s, bool force)
+        {
+            int place = Prefs.ClockPlace;
+            bool doto = IsDoto();
+            if (s.Width <= 0 || s.Height <= 0) return;
+            if (!force && lastShapePlace == place && lastShapeDoto == doto && Math.Abs(lastShapeSize.Width - s.Width) < 0.5 && Math.Abs(lastShapeSize.Height - s.Height) < 0.5)
+                return;
+            lastShapePlace = place;
+            lastShapeDoto = doto;
+            lastShapeSize = s;
+            if (place == 1)
+            {
+                if (doto)
+                {
+                    double r = Math.Min(11, s.Height * 0.45);
+                    Geometry fillGeo = TopTabGeometry(s.Width, s.Height, r, 0, true);
+                    bgShape.Data = fillGeo;
+                    glossShape.Data = fillGeo;
+                    strokeShape.Data = TopTabGeometry(s.Width, s.Height, Math.Max(4, r - 0.5), 0.5, false);
+                    innerStrokeShape.Data = TopTabGeometry(s.Width, s.Height, Math.Max(3, r - 2.5), 2.5, false);
+                }
+                else
+                {
+                    double maxR = Math.Max(6, Math.Min(TopRadius, s.Height - Flare - 2));
+                    Geometry fillGeo = TopFlareGeometry(s.Width, s.Height, maxR, Flare, true);
+                    bgShape.Data = fillGeo;
+                    glossShape.Data = fillGeo;
+                    strokeShape.Data = TopFlareGeometry(s.Width, s.Height, maxR, Flare, false);
+                    innerStrokeShape.Data = Geometry.Empty;
+                }
+            }
+            else
+            {
+                double r = Math.Min(FloatRadius, Math.Min(s.Height / 2, s.Width / 2));
+                Geometry fillGeo = new RectangleGeometry(new Rect(0, 0, s.Width, s.Height), r, r);
+                bgShape.Data = fillGeo;
+                glossShape.Data = fillGeo;
+                strokeShape.Data = new RectangleGeometry(new Rect(0.5, 0.5, Math.Max(0, s.Width - 1), Math.Max(0, s.Height - 1)), Math.Max(0, r - 0.5), Math.Max(0, r - 0.5));
+                innerStrokeShape.Data = doto
+                    ? (Geometry)new RectangleGeometry(new Rect(2.5, 2.5, Math.Max(0, s.Width - 5), Math.Max(0, s.Height - 5)), Math.Max(0, r - 2.5), Math.Max(0, r - 2.5))
+                    : Geometry.Empty;
+            }
+        }
+
+        void ApplySurface()
+        {
+            bool light = UI.Light;
+            bool glass = UI.Theme == "glass" || light;
+            bool doto = IsDoto();
+            if (doto)
+            {
+                if (light)
+                {
+                    bgShape.Fill = new SolidColorBrush(Color.FromArgb((byte)(isHover ? 0xEE : 0xDC), 0xF4, 0xF4, 0xF7));
+                    strokeShape.Stroke = new SolidColorBrush(Color.FromArgb((byte)(isHover ? 0x58 : 0x3A), 0, 0, 0));
+                    innerStrokeShape.Stroke = new SolidColorBrush(Color.FromArgb(0x18, 0, 0, 0));
+                }
+                else
+                {
+                    byte bgA = glass ? (byte)(isHover ? 0xD2 : 0xB8) : (byte)(isHover ? 0xFF : 0xF8);
+                    byte stA = glass ? (byte)(isHover ? 0xB0 : 0x74) : (byte)(isHover ? 0x6A : 0x42);
+                    bgShape.Fill = new SolidColorBrush(Color.FromArgb(bgA, 0x0A, 0x0A, 0x0F));
+                    strokeShape.Stroke = new SolidColorBrush(Color.FromArgb(stA, 255, 255, 255));
+                    innerStrokeShape.Stroke = new SolidColorBrush(Color.FromArgb((byte)(isHover ? 0x26 : 0x1A), 255, 255, 255));
+                }
+                innerStrokeShape.Fill = null;
+                innerStrokeShape.StrokeThickness = 1;
+                timeRow.Effect = light ? null : new DropShadowEffect { BlurRadius = 6, ShadowDepth = 0, Color = Colors.White, Opacity = isHover ? 0.48 : 0.32 };
+            }
+            else
+            {
+                if (light)
+                {
+                    bgShape.Fill = new SolidColorBrush(Color.FromArgb((byte)(isHover ? 0xB4 : 0x96), 0xF6, 0xF6, 0xF8));
+                    strokeShape.Stroke = new SolidColorBrush(Color.FromArgb((byte)(isHover ? 0x56 : 0x38), 0, 0, 0));
+                }
+                else
+                {
+                    byte bgA = glass ? (byte)(isHover ? 0x7A : 0x5C) : (byte)(isHover ? 0xFF : 0xF4);
+                    byte stA = glass ? (byte)(isHover ? 0xB8 : 0x80) : (byte)(isHover ? 0x68 : 0x40);
+                    bgShape.Fill = new SolidColorBrush(glass ? Color.FromArgb(bgA, 0x14, 0x14, 0x1C) : Color.FromArgb(bgA, 0x1B, 0x1B, 0x21));
+                    strokeShape.Stroke = new SolidColorBrush(Color.FromArgb(stA, 255, 255, 255));
+                }
+                innerStrokeShape.Stroke = null;
+                timeRow.Effect = null;
+            }
+            bgShape.Stroke = null;
+            strokeShape.Fill = null;
+            strokeShape.StrokeThickness = 1;
+            strokeShape.StrokeStartLineCap = PenLineCap.Round;
+            strokeShape.StrokeEndLineCap = PenLineCap.Round;
+
+            byte topAlpha = doto
+                ? (byte)(light ? (isHover ? 0x68 : 0x48) : (isHover ? 0x28 : 0x16))
+                : (byte)(light ? (isHover ? 0x98 : 0x70) : glass ? (isHover ? 0x52 : 0x30) : (isHover ? 0x1E : 0x00));
+            LinearGradientBrush g = new LinearGradientBrush();
+            g.StartPoint = new Point(0, 0);
+            g.EndPoint = new Point(0, 1);
+            g.GradientStops.Add(new GradientStop(Color.FromArgb(topAlpha, 255, 255, 255), 0));
+            g.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.65));
+            glossShape.Fill = g;
+        }
+
+        public void ApplyTheme()
+        {
+            ApplySurface();
+        }
+
+        public void ApplyLayer()
+        {
+            bool top = Prefs.ClockLayer == 0;
+            Topmost = top;
+            if (hwnd == IntPtr.Zero) return;
+            Native.SetWindowPos(hwnd, top ? HWND_TOPMOST : HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+
+        public void ApplyPrefs()
+        {
+            ApplyFont();
+            ApplyContentLayout();
+            UpdateClock();
+            ApplyTheme();
+            SyncVisibility();
+            if (IsVisible)
+            {
+                UpdateLayout();
+                ApplyLayer();
+                ApplySavedPos();
+                ScheduleNextMinute();
+                SyncColonBlink();
+            }
+        }
+
+        public void SyncVisibility()
+        {
+            bool want = Prefs.ClockOn && !fullscreenHidden;
+            if (want)
+            {
+                if (!IsVisible)
+                {
+                    ApplyFont();
+                    UpdateClock();
+                    ApplyContentLayout();
+                    ApplyTheme();
+                    Show();
+                    UpdateLayout();
+                    UpdateScale();
+                    ApplySavedPos();
+                    ApplyLayer();
+                    ScheduleNextMinute();
+                    SyncColonBlink();
+                }
+            }
+            else
+            {
+                minuteTimer.Stop();
+                if (IsVisible) Hide();
+                SyncColonBlink();
+            }
+        }
+
+        public void SetFullscreenForMonitor(WF.Screen fsScreen, bool active)
+        {
+            if (!Prefs.ClockOn) { fullscreenHidden = false; return; }
+            if (active)
+            {
+                WF.Screen mine = CurrentScreen();
+                if (fsScreen == null || mine.DeviceName == fsScreen.DeviceName)
+                {
+                    fullscreenHidden = true;
+                    SyncVisibility();
+                }
+            }
+            else
+            {
+                if (fullscreenHidden)
+                {
+                    fullscreenHidden = false;
+                    SyncVisibility();
+                }
+            }
+        }
+
+        public void ResetPosition()
+        {
+            Prefs.ClockFloatX = int.MinValue;
+            Prefs.ClockFloatY = int.MinValue;
+            Prefs.ClockTopX = int.MinValue;
+            if (IsVisible) ApplySavedPos();
+        }
+
+        WF.Screen CurrentScreen()
+        {
+            if (hwnd != IntPtr.Zero && IsVisible) return WF.Screen.FromHandle(hwnd);
+            return WF.Screen.PrimaryScreen;
+        }
+
+        void GetPixelSize(out int w, out int h)
+        {
+            UpdateScale();
+            if (hwnd != IntPtr.Zero && IsVisible)
+            {
+                RECT wr;
+                if (GetWindowRect(hwnd, out wr) && wr.Right > wr.Left && wr.Bottom > wr.Top)
+                {
+                    w = wr.Right - wr.Left;
+                    h = wr.Bottom - wr.Top;
+                    return;
+                }
+            }
+            double dw = ActualWidth > 0 ? ActualWidth : outer.ActualWidth;
+            double dh = ActualHeight > 0 ? ActualHeight : outer.ActualHeight;
+            w = Math.Max(60, (int)Math.Round(dw * currentScale));
+            h = Math.Max(28, (int)Math.Round(dh * currentScale));
+        }
+
+        void ApplySavedPos()
+        {
+            if (hwnd == IntPtr.Zero) return;
+            int w, h;
+            GetPixelSize(out w, out h);
+            int padPx = PadPx();
+            DR.Rectangle pb = WF.Screen.PrimaryScreen.Bounds;
+            DR.Rectangle vs = WF.SystemInformation.VirtualScreen;
+            int x, y;
+            if (Prefs.ClockPlace == 1)
+            {
+                int savedX = Prefs.ClockTopX;
+                if (savedX == int.MinValue)
+                {
+                    x = pb.Left + (pb.Width - w) / 2;
+                    y = pb.Top;
+                }
+                else
+                {
+                    WF.Screen sc = WF.Screen.FromPoint(new DR.Point(savedX + w / 2, pb.Top + 10));
+                    DR.Rectangle b = sc.Bounds;
+                    int minX = b.Left - padPx;
+                    int maxX = Math.Max(minX, b.Right - w + padPx);
+                    x = ClampInt(savedX, minX, maxX);
+                    y = b.Top;
+                }
+            }
+            else
+            {
+                int sx = Prefs.ClockFloatX, sy = Prefs.ClockFloatY;
+                if (sx == int.MinValue || sy == int.MinValue)
+                {
+                    double ps = UI.ScaleOf(WF.Screen.PrimaryScreen);
+                    int rightGap = (int)Math.Round((Layout.Side == 2 ? 72 : 18) * ps);
+                    int topGap = (int)Math.Round(14 * ps);
+                    x = pb.Right - w + padPx - rightGap;
+                    y = pb.Top + topGap - padPx;
+                }
+                else
+                {
+                    int minX = vs.Left - padPx;
+                    int maxX = Math.Max(minX, vs.Right - w + padPx);
+                    int minY = vs.Top - padPx;
+                    int maxY = Math.Max(minY, vs.Bottom - h + padPx);
+                    x = ClampInt(sx, minX, maxX);
+                    y = ClampInt(sy, minY, maxY);
+                }
+            }
+            Native.SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        void RecenterAfterResize()
+        {
+            if (hwnd == IntPtr.Zero || Prefs.ClockPlace != 1) return;
+            RECT wr;
+            if (!GetWindowRect(hwnd, out wr)) return;
+            int w = wr.Right - wr.Left;
+            int padPx = PadPx();
+            WF.Screen sc = WF.Screen.FromPoint(new DR.Point((wr.Left + wr.Right) / 2, wr.Top + 10));
+            DR.Rectangle b = sc.Bounds;
+            int minX = b.Left - padPx;
+            int maxX = Math.Max(minX, b.Right - w + padPx);
+            int x = ClampInt(wr.Left, minX, maxX);
+            if (x != wr.Left || wr.Top != b.Top)
+                Native.SetWindowPos(hwnd, IntPtr.Zero, x, b.Top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+
+        public void EnsureOnScreen()
+        {
+            if (!IsVisible || hwnd == IntPtr.Zero) return;
+            ApplySavedPos();
+        }
+
+        void SaveCurrentPos()
+        {
+            if (hwnd == IntPtr.Zero) return;
+            RECT wr;
+            if (!GetWindowRect(hwnd, out wr)) return;
+            if (Prefs.ClockPlace == 1) Prefs.ClockTopX = wr.Left;
+            else { Prefs.ClockFloatX = wr.Left; Prefs.ClockFloatY = wr.Top; }
+        }
+
+        void GetAnchorInfo(out Rect anchorDip, out Rect scrDip, out double scale)
+        {
+            if (hwnd != IntPtr.Zero && pillHost.ActualWidth > 0 && pillHost.ActualHeight > 0)
+            {
+                try
+                {
+                    WF.Screen sc = WF.Screen.FromHandle(hwnd);
+                    scale = UI.ScaleOf(sc);
+                    if (scale <= 0) scale = 1;
+                    Point tl = pillHost.PointToScreen(new Point(0, 0));
+                    Point br = pillHost.PointToScreen(new Point(pillHost.ActualWidth, pillHost.ActualHeight));
+                    anchorDip = new Rect(tl.X / scale, tl.Y / scale, Math.Max(1, (br.X - tl.X) / scale), Math.Max(1, (br.Y - tl.Y) / scale));
+                    scrDip = new Rect(sc.Bounds.Left / scale, sc.Bounds.Top / scale, sc.Bounds.Width / scale, sc.Bounds.Height / scale);
+                    return;
+                }
+                catch { }
+            }
+            WF.Screen p = WF.Screen.PrimaryScreen;
+            scale = UI.ScaleOf(p);
+            if (scale <= 0) scale = 1;
+            scrDip = new Rect(p.Bounds.Left / scale, p.Bounds.Top / scale, p.Bounds.Width / scale, p.Bounds.Height / scale);
+            anchorDip = new Rect(Left, Top, ActualWidth, ActualHeight);
+        }
+
+        void OpenMenu()
+        {
+            ContextMenu cm = new ContextMenu();
+            MenuItem miFloat = new MenuItem { Header = "Floating", IsCheckable = true, IsChecked = Prefs.ClockPlace == 0 };
+            miFloat.Click += delegate { Prefs.ClockPlace = 0; ApplyPrefs(); if (OnChanged != null) OnChanged(); };
+            MenuItem miTop = new MenuItem { Header = "Top edge", IsCheckable = true, IsChecked = Prefs.ClockPlace == 1 };
+            miTop.Click += delegate { Prefs.ClockPlace = 1; ApplyPrefs(); if (OnChanged != null) OnChanged(); };
+            MenuItem miOnTop = new MenuItem { Header = "Always on top", IsCheckable = true, IsChecked = Prefs.ClockLayer == 0 };
+            miOnTop.Click += delegate { Prefs.ClockLayer = 0; ApplyLayer(); if (OnChanged != null) OnChanged(); };
+            MenuItem miBehind = new MenuItem { Header = "Behind windows", IsCheckable = true, IsChecked = Prefs.ClockLayer == 1 };
+            miBehind.Click += delegate { Prefs.ClockLayer = 1; ApplyLayer(); if (OnChanged != null) OnChanged(); };
+            MenuItem miFont = new MenuItem { Header = "Font" };
+            for (int fi = 0; fi < FontNames.Length; fi++)
+            {
+                int idx = fi;
+                MenuItem fItem = new MenuItem { Header = FontNames[fi], IsCheckable = true, IsChecked = Prefs.ClockFont == idx };
+                fItem.Click += delegate { Prefs.ClockFont = idx; ApplyPrefs(); if (OnChanged != null) OnChanged(); };
+                miFont.Items.Add(fItem);
+            }
+            MenuItem miReset = new MenuItem { Header = "Reset position" };
+            miReset.Click += delegate { ResetPosition(); };
+            MenuItem miHide = new MenuItem { Header = "Hide clock widget" };
+            miHide.Click += delegate { Prefs.ClockOn = false; SyncVisibility(); if (OnChanged != null) OnChanged(); };
+            cm.Items.Add(miFloat);
+            cm.Items.Add(miTop);
+            cm.Items.Add(new Separator());
+            cm.Items.Add(miOnTop);
+            cm.Items.Add(miBehind);
+            cm.Items.Add(new Separator());
+            cm.Items.Add(miFont);
+            cm.Items.Add(miReset);
+            cm.Items.Add(miHide);
+            cm.PlacementTarget = this;
+            cm.IsOpen = true;
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            minuteTimer.Stop();
+            colonAnimating = false;
+            colonText.BeginAnimation(UIElement.OpacityProperty, null);
+            if (hookedEvents)
+            {
+                hookedEvents = false;
+                Microsoft.Win32.SystemEvents.TimeChanged -= timeChangedHandler;
+                Microsoft.Win32.SystemEvents.PowerModeChanged -= powerHandler;
+            }
+            base.OnClosed(e);
+        }
+    }
+
     // ================= program =================
     static class Program
     {
@@ -12348,6 +13400,7 @@ namespace SlideDock
                 TrayPop trayPop = new TrayPop();
                 QuickPop quick = new QuickPop();
                 SysMonPop sysMon = new SysMonPop();
+                ClockWidget clockWidget = new ClockWidget();
                 cal.OnNotifications = delegate { WinKeyHook.SendWinCombo(0x4E); };
                 double sysScale;
                 using (DR.Graphics g = DR.Graphics.FromHwnd(IntPtr.Zero)) sysScale = g.DpiX / 96.0;
@@ -12387,6 +13440,12 @@ namespace SlideDock
                     d.OnToggle = delegate { use(d); toggle(); };
                     d.OnDoubleClick = hideAll;
                     d.OnFullscreen = hideAll;
+                    d.OnFullscreenChanged = delegate(bool active)
+                    {
+                        WF.Screen sc = null;
+                        foreach (WF.Screen s0 in WF.Screen.AllScreens) if (s0.DeviceName == d.Device) { sc = s0; break; }
+                        clockWidget.SetFullscreenForMonitor(sc, active);
+                    };
                     d.OnPopup = delegate { };
                     d.OnSearch = delegate { use(d); if (switchTo(search)) search.ShowPanel(d.SurfaceTop); };
                     d.OnQuick = delegate(string mode)
@@ -12404,6 +13463,12 @@ namespace SlideDock
                     d.AnyPopupOpen = delegate { if (cur != d) return false; foreach (Popover p in pops) if (p.IsOpen) return true; return false; };
                 };
                 foreach (DockWindow d in docks) { wire(d); d.Show(); }
+                clockWidget.OnClick = delegate(Rect anchor, Rect scrDip, double scale)
+                {
+                    if (switchTo(cal)) cal.ShowFromAnchor(anchor, scrDip, scale);
+                };
+                clockWidget.OnChanged = delegate { if (start.IsOpen) start.RefreshSettings(); };
+                clockWidget.SyncVisibility();
                 WinKeyHook.OnWinTap = delegate { use(dockAtCursor()); toggle(); };
                 // tombol Windows tetap membuka Start dock, kecuali saat game fullscreen (Direct3D) / mode presentasi
                 WinKeyHook.Enabled = delegate { int st; return Native.SHQueryUserNotificationState(out st) != 0 || (st != 3 && st != 4); };
@@ -12487,6 +13552,7 @@ namespace SlideDock
                 {
                     foreach (DockWindow d in docks) d.ApplyTheme(th);
                     syncTheme();
+                    clockWidget.ApplyTheme();
                     foreach (Popover pp in pops) pp.RefreshSurface();
                 };
                 themeGlass.Click += delegate { setTheme("glass"); };
@@ -12516,6 +13582,7 @@ namespace SlideDock
                     tray.Dispose();
                     WinKeyHook.Uninstall();
                     TaskbarCtl.Restore();
+                    try { clockWidget.Close(); } catch { }
                     foreach (DockWindow d in docks) d.Close();
                     app.Shutdown();
                 };
@@ -12635,7 +13702,7 @@ namespace SlideDock
                 calTimer.Tick += delegate { calTimer.Interval = TimeSpan.FromMinutes(15); CalData.Refresh(app.Dispatcher, false); };
                 calTimer.Start();
 
-                Action applyDock = delegate { foreach (DockWindow d in docks) d.ApplyPrefs(); };
+                Action applyDock = delegate { foreach (DockWindow d in docks) d.ApplyPrefs(); clockWidget.UpdateClock(); };
                 // Dock settings di Start: tiap pilihan langsung berlaku
                 string[] themeKeys = new string[] { "glass", "glass2", "dark" };
                 start.SettingsProvider = delegate
@@ -12667,9 +13734,9 @@ namespace SlideDock
                     l.Add(new DockSetting { Section = "Appearance", Label = "Clock", Choices = new string[] { "24-hour", "12-hour" },
                         Get = delegate { return Prefs.Clock12 ? 1 : 0; },
                         Set = delegate(int i) { Prefs.Clock12 = i == 1; applyDock(); } });
-                    l.Add(new DockSetting { Section = "Appearance", Label = "Show date under the clock", Toggle = true,
-                        Get = delegate { return Prefs.ShowDate ? 1 : 0; },
-                        Set = delegate(int i) { Prefs.ShowDate = i != 0; applyDock(); } });
+                    l.Add(new DockSetting { Section = "Appearance", Label = "Dock clock display", Choices = new string[] { "Time & date", "Time only", "Date only" },
+                        Get = delegate { return Prefs.DockClock; },
+                        Set = delegate(int i) { Prefs.DockClock = i; applyDock(); } });
                     l.Add(new DockSetting { Section = "Appearance", Label = "Battery percentage on the dock", Toggle = true,
                         Get = delegate { return Prefs.BatteryPct ? 1 : 0; },
                         Set = delegate(int i) { Prefs.BatteryPct = i != 0; applyDock(); } });
@@ -12699,6 +13766,26 @@ namespace SlideDock
                     l.Add(new DockSetting { Section = "Dock behavior", Label = "Start with Windows", Toggle = true,
                         Get = delegate { return AutoStartOn() ? 1 : 0; },
                         Set = delegate(int i) { SetAutoStart(i != 0); auto.Checked = AutoStartOn(); } });
+
+                    // ---- widget jam terpisah (mini pill) ----
+                    l.Add(new DockSetting { Section = "Clock widget", Label = "Standalone clock widget", Toggle = true,
+                        Get = delegate { return Prefs.ClockOn ? 1 : 0; },
+                        Set = delegate(int i) { Prefs.ClockOn = i != 0; clockWidget.ApplyPrefs(); start.RefreshSettings(); } });
+                    if (Prefs.ClockOn)
+                    {
+                        l.Add(new DockSetting { Section = "Clock widget", Label = "Placement", Choices = new string[] { "Floating", "Top edge" },
+                            Get = delegate { return Prefs.ClockPlace; },
+                            Set = delegate(int i) { Prefs.ClockPlace = i; clockWidget.ApplyPrefs(); } });
+                        l.Add(new DockSetting { Section = "Clock widget", Label = "Layer", Choices = new string[] { "Always on top", "Behind windows" },
+                            Get = delegate { return Prefs.ClockLayer; },
+                            Set = delegate(int i) { Prefs.ClockLayer = i; clockWidget.ApplyLayer(); } });
+                        l.Add(new DockSetting { Section = "Clock widget", Label = "Font", Choices = new string[] { "Space Grotesk", "Doto", "Fraunces" },
+                            Get = delegate { return Prefs.ClockFont; },
+                            Set = delegate(int i) { Prefs.ClockFont = i; clockWidget.ApplyPrefs(); } });
+                        l.Add(new DockSetting { Section = "Clock widget", Label = "Drag to move (along the top edge in Top edge mode). Click to open the calendar." });
+                        l.Add(new DockSetting { Section = "Clock widget", Label = "Reset clock position",
+                            Click = delegate { clockWidget.ResetPosition(); } });
+                    }
 
                     // ---- isi dock ----
                     l.Add(new DockSetting { Section = "Dock contents", Label = "Show apps", Choices = new string[] { "Pinned & open", "Pinned only", "Open only" },
@@ -12903,10 +13990,12 @@ namespace SlideDock
                             if (Layout.V) docks[i].Height = r.Height; else docks[i].Width = r.Width;
                             docks[i].Reposition();
                         }
+                        clockWidget.EnsureOnScreen();
                         return;
                     }
                     Log("screens changed: " + docks.Count + " -> " + screens.Length + ", rebuilding docks");
                     rebuildDocks();
+                    clockWidget.EnsureOnScreen();
                 };
                 Microsoft.Win32.SystemEvents.DisplaySettingsChanged += delegate
                 {
